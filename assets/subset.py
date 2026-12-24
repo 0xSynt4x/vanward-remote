@@ -42,10 +42,13 @@ def subset_font(src: Path, dst: Path, text: str, **kw):
 
 
 def main():
-    # Noto Sans SC is a variable font: pin it at weight 400 first.
-    pinned = HERE / "NotoSansSC-Regular.ttf"
+    # Noto Sans SC is a variable font: pin it at one weight first. The
+    # design's font (Microsoft YaHei UI Regular) is much heavier than Noto
+    # 400, so the UI embeds 500 — adjust with CJK_WGHT.
+    wght = int(os.environ.get("CJK_WGHT", "500"))
+    pinned = HERE / f"NotoSansSC-{wght}.ttf"
     with TTFont(NOTO) as vf:
-        instancer.instantiateVariableFont(vf, {"wght": 400}, inplace=True)
+        instancer.instantiateVariableFont(vf, {"wght": wght}, inplace=True)
         vf.save(pinned)
     subset_font(pinned, HERE / "cjk.ttf", CJK_TEXT + ASCII + SYMBOLS)
     pinned.unlink()

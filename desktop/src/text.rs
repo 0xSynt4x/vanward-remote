@@ -30,7 +30,10 @@ pub enum Family {
 /// vs YaHei's 0.93–0.97, measured with `assets/font_metrics.py`), which is
 /// what made every label look small next to the design. Scale CJK up so the
 /// *ink* matches instead of the nominal size.
-const CJK_SIZE_FACTOR: f32 = 1.15;
+const CJK_SIZE_FACTOR: f32 = 1.1;
+/// Inter's strokes are thinner than the design's Segoe UI at small sizes;
+/// scale the Latin/numeral face up too so it reads the same weight.
+const NUM_SIZE_FACTOR: f32 = 1.15;
 
 impl Family {
     fn pick(c: char, primary: Family) -> Family {
@@ -127,11 +130,12 @@ fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line
     for c in text.chars() {
         let fam = Family::pick(c, primary);
         let font = fonts.get(fam);
-        let glyph_scale = if fam == Family::Cjk {
-            ab_glyph::PxScale { x: scale.x * CJK_SIZE_FACTOR, y: scale.y * CJK_SIZE_FACTOR }
-        } else {
-            scale
+        let factor = match fam {
+            Family::Cjk => CJK_SIZE_FACTOR,
+            Family::Num => NUM_SIZE_FACTOR,
+            Family::NumLight => 1.0,
         };
+        let glyph_scale = ab_glyph::PxScale { x: scale.x * factor, y: scale.y * factor };
         let sf = font.as_scaled(glyph_scale);
         let id = sf.glyph_id(c);
         if let Some((pf, pid)) = &prev {
