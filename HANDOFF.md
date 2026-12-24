@@ -203,3 +203,50 @@ debug 版每帧约 600 ms，没法用，只能 release 跑。
 - 性能（Linux release，600 帧均值）：加热 3.8ms/帧、预约弹窗 5.0ms、登录 1.2ms；静止零重画。手段：背景 sRGB 合成+缓存表、圆环单 path 渐变描边、形状/图标/字形覆盖掩码缓存。
 - 字体子集补了「峰有没绑」等缺字（`assets/subset.py` 支持 `NOTO_SANS_SC` 环境变量指定源字体）。
 - 仍未真机验证：runtime 连接层、预约三步下发顺序、窗口拖动/DPI（需 Windows 实机）。
+---
+
+## 2026-12-24 小满接手（本机 Windows 实机）
+
+### 实机问题 1：连不上 —— 已修，真机验证通过
+
+根因是**三个 bug 叠加**，全在 `runtime/src/lib.rs`，全是上一轮交接前就埋下的：
+
+1. **TLS 握手用 100ms 读超时。** `connect_with_timeout` 先把 socket 读超时设成 100ms（给后面的轮询用），再调 `tungstenite::client_tls` 做握手——握手要读服务器响应，100ms 内到不了，直接 `os error 10060`。表现：日志每 6 秒一条「ws connect failed」，永远连不上。**修**：握手用 10 秒超时，握手完成后再切到 100ms。
+2. **读循环把轮询超时当成 EOF。** `read_frame` 在 100ms 没读到时返回 `Ok(None)`，循环里 `Ok(None) => break` 把它当断线——连上也立刻断。**修**：`Ok(None) => {}`，继续循环。
+3. **乐观更新自锁死锁。** `if let Some(s) = self.shared.lock().unwrap().snap.state.clone() { self.publish_state(...) }`——`if let` 的 scrutinee 临时 guard 活到块尾，`publish_state` 里再 lock 同一个不可重入 Mutex → 工作线程死锁，UI 跟着卡。**修**：先 clone 到局部变量再进 `if let`。另修了「下发值和当前一样时误报设备未响应」：设备不会为没变化的设定推状态，现在当场确认。
+
+**真机验证（本机 MSVC 编译，用寒哥已存的 session）**：启动 1 秒内连上，拿到真实状态 `power=true mode=11 target=75 current=74 mask=1`，预约三槽 08:54 / 01:26 / 08:56 读出；GUI 显示已连接、待机、61℃、剩余热水 75%、预约高亮。下发 `SetTemp 75`（与当前值相同）HTTP 200 且当场确认。
+
+**没验证的**：真正会改变状态的指令（切模式、改温度、改预约）——现在热水器在预约模式保温，没动。要用 `probe --act temp=N` 发一个不同的值才能验证设备推送确认这一步。
+
+交叉编译链路的嫌疑**排除**：MSVC 版每一层都通，问题在代码不在工具链。
+
+### 实机问题 2：字体小 —— 根因找到，已补偿
+
+**不是缩放系数**：实机 `window 340x500 px, scale 1`，大字「0」实机 50px / 离屏 49px，一样。
+
+**根因是字体换了**。设计稿字体栈 `"DIN Alternate","Segoe UI",system-ui`，寒哥机器上没有 DIN，实际渲染 **Segoe UI + 微软雅黑 UI**。内嵌的是 **Inter + Noto Sans SC**。用 `assets/font_metrics.py` 量墨迹高度：
+
+| | 我们 | 设计稿实际 | 差 |
+|---|---|---|---|
+| 数字 | Inter 0.73–0.75 em | Segoe UI 0.70–0.72 em | 我们略大，不小 |
+| 中文 | Noto 0.88–0.92 em | 雅黑 0.93–0.97 em | **小 5%** |
+
+小字号（模式名 10px、标签 10–11px）下 5% 就是半像素，抗锯齿后显得糊+小，所以「明显小一截」。
+
+**补偿**：`text.rs` 里 CJK 字号乘 `CJK_SIZE_FACTOR = 1.05`，让墨迹高度对齐雅黑（10px 雅黑 → 9.69px 墨迹；10px Noto × 1.05 → 9.67px）。ASCII 数字不补。离屏截图验证：中文明显饱满，布局没溢出。
+
+**这是近似，不是逐像素一致。** 要完全一致只能内嵌微软雅黑（商业字体，自用可以，不能分发）。寒哥定。
+
+### 新增工具
+
+- `runtime/src/bin/probe.rs` —— 逐层探测（DNS / HTTPS / WSS 握手 / 凭据库 / session），`--act read` 真机只读，`--act temp=N` 下发。`cargo run --release -p heater-runtime --bin probe -- --act read`
+- `HEATER_LIVE_SHOT=<png>` + `HEATER_SHOT_AFTER=<秒>` —— 真窗口连真机跑 N 秒后存图退出（`HEATER_SHOT` 是离屏 demo，两者不能同时用）
+- `%APPDATA%\heater-remote\log.txt` —— 接手方写好的 `diag.rs` 之前没接上（没有 `mod diag`），现在接了，连接里程碑、下发结果、失败原因都写，自动抹凭据
+
+### 仍待寒哥定 / 没做
+
+- 真正改变状态的下发验证（切模式、调温、预约三步）
+- 中文字体：接受 1.05 补偿，还是换内嵌微软雅黑
+- 登录图形验证码（409）、pick_device 多设备、DWM 圆角 8px 非 18px —— 同前
+- 本地目录 `G:\AI\WorkSpace\热水器遥控` 现已关联远端仓库，HEAD 领先 origin 三个提交，**还没推**
