@@ -36,6 +36,23 @@ pub enum Sheet {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelColumn {
+    Hour,
+    Minute,
+}
+
+/// One time-picker column being dragged. Only `column` moves; the other
+/// column keeps its value (dragging both was the reported bug).
+#[derive(Debug, Clone, Copy)]
+pub struct WheelDrag {
+    pub column: WheelColumn,
+    /// Pointer y at press.
+    pub y0: f32,
+    /// Column value at press.
+    pub value0: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Login,
     Main,
@@ -118,8 +135,7 @@ pub struct App {
     pub sw_anim: [f32; 3],
     pub wheel_h: f32,
     pub wheel_m: f32,
-    /// Dragging a wheel column: (pointer y at press, hour at press, minute at press).
-    pub wheel_drag: Option<(f32, f32, f32)>,
+    pub wheel_drag: Option<WheelDrag>,
     pub adjusting_until: f32,
     /// Local temperature preview while dragging the ring / scrolling.
     /// Shown instead of the device-reported target so a status push
@@ -605,10 +621,16 @@ impl App {
             changed = true;
         }
         if let Some(Sheet::Time { .. }) = self.sheet {
-            if let Some((y0, h0, m0)) = self.wheel_drag {
-                let dy = p.y - y0;
-                self.wheel_h = (h0 - dy / 38.0).clamp(0.0, 23.0);
-                self.wheel_m = (m0 - dy / 38.0).clamp(0.0, 59.0);
+            if let Some(drag) = self.wheel_drag {
+                let dy = p.y - drag.y0;
+                match drag.column {
+                    WheelColumn::Hour => {
+                        self.wheel_h = (drag.value0 - dy / 38.0).clamp(0.0, 23.0);
+                    }
+                    WheelColumn::Minute => {
+                        self.wheel_m = (drag.value0 - dy / 38.0).clamp(0.0, 59.0);
+                    }
+                }
                 changed = true;
             }
         }
@@ -645,8 +667,19 @@ impl App {
                     }
                     Hit::Mode(i) => self.a_mode_press[i] = 1.0,
                     Hit::Power => self.a_power_press = 1.0,
-                    Hit::WheelHour | Hit::WheelMin => {
-                        self.wheel_drag = Some((p.y, self.wheel_h, self.wheel_m));
+                    Hit::WheelHour => {
+                        self.wheel_drag = Some(WheelDrag {
+                            column: WheelColumn::Hour,
+                            y0: p.y,
+                            value0: self.wheel_h,
+                        });
+                    }
+                    Hit::WheelMin => {
+                        self.wheel_drag = Some(WheelDrag {
+                            column: WheelColumn::Minute,
+                            y0: p.y,
+                            value0: self.wheel_m,
+                        });
                     }
                     _ => {}
                 }
@@ -1359,6 +1392,48 @@ mod tests {
         app.wheel(16.0);
         app.tick(1.0);
         assert!(app.rt.demo_actions().is_empty());
+    }
+
+    fn time_picker_app() -> App {
+        let mut app = test_app();
+        app.sheet = Some(Sheet::Time {
+            slot: 0,
+            pick: TimeOfDay { hour: 11, minute: 56 },
+        });
+        app.sheet_t = 1.0;
+        app.wheel_h = 11.0;
+        app.wheel_m = 56.0;
+        app
+    }
+
+    #[test]
+    fn dragging_hour_column_leaves_minute_alone() {
+        let mut app = time_picker_app();
+        let sheet = app.sheet_rect().unwrap();
+        let (hour_r, _) = hit::wheel_rects(sheet);
+        let start = hour_r.center();
+        assert!(app.pointer_down(start));
+        // Drag up two rows: hour 11 -> 13, minute must stay 56.
+        app.pointer_moved(Pos::new(start.x, start.y - 76.0));
+        assert_eq!(app.wheel_h, 13.0);
+        assert_eq!(app.wheel_m, 56.0, "minute column must not follow");
+        app.pointer_up(Pos::new(start.x, start.y - 76.0));
+        assert_eq!(app.wheel_m, 56.0);
+    }
+
+    #[test]
+    fn dragging_minute_column_leaves_hour_alone() {
+        let mut app = time_picker_app();
+        let sheet = app.sheet_rect().unwrap();
+        let (_, min_r) = hit::wheel_rects(sheet);
+        let start = min_r.center();
+        assert!(app.pointer_down(start));
+        // Drag down one row: minute 56 -> 55, hour must stay 11.
+        app.pointer_moved(Pos::new(start.x, start.y + 38.0));
+        assert_eq!(app.wheel_m, 55.0);
+        assert_eq!(app.wheel_h, 11.0, "hour column must not follow");
+        app.pointer_up(Pos::new(start.x, start.y + 38.0));
+        assert_eq!(app.wheel_h, 11.0);
     }
 
     #[test]
