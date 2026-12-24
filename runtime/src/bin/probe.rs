@@ -127,16 +127,16 @@ fn e2e(act: &str) {
         return;
     }
     // `sched`: restore the reservation (slot 1 on at 08:54, 75℃) via the
-// three-step path the UI uses, then wait and read the final state.
+    // single-command path the UI uses, then wait and read the final state.
     if act == "sched" {
         use heater_core::TimeOfDay;
-        let slots: [(TimeOfDay, u32, bool); 3] = [
-            (TimeOfDay { hour: 8, minute: 54 }, 75, true),
-            (TimeOfDay { hour: 1, minute: 26 }, 75, false),
-            (TimeOfDay { hour: 8, minute: 56 }, 75, false),
+        let slots: [(TimeOfDay, bool); 3] = [
+            (TimeOfDay { hour: 8, minute: 54 }, true),
+            (TimeOfDay { hour: 1, minute: 26 }, false),
+            (TimeOfDay { hour: 8, minute: 56 }, false),
         ];
-        eprintln!("e2e: sending act_schedule (3 commands)…");
-        h.act_schedule(&slots);
+        eprintln!("e2e: sending act_schedule (1 command)…");
+        h.act_schedule(&slots, 75);
         let t1 = Instant::now();
         while t1.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(100));
