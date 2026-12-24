@@ -1,0 +1,31 @@
+[package]
+name = "heater-desktop"
+version = "0.2.0"
+edition = "2021"
+description = "Vanward E60-A7Pro-33 remote — pure-CPU Rust desktop shell"
+license = "MIT"
+
+[[bin]]
+name = "heater-desktop"
+path = "src/main.rs"
+
+[dependencies]
+heater-core = { path = "../core" }
+heater-runtime = { path = "../runtime" }
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.12"
+ab_glyph = "0.2"
+log = "0.4"
+env_logger = "0.11"
+
+[features]
+default = []
+# Save a screenshot and exit (HEATER_SHOT=<png>) without a desktop session.
+screenshot = ["dep:image"]
+
+[dependencies.image]
+version = "0.25"
+default-features = false
+features = ["png"]
+optional = true

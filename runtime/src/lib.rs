@@ -1,0 +1,687 @@
+//! heater-runtime: connection management + state machine, shared by every UI
+//! shell (desktop/egui, Android). The UI never talks to the vendor cloud
+//! directly — it reads a [`Snapshot`] and calls the `act_*` methods.
+//!
+//! ## Threading
+//!
+//! * UI thread: holds a [`Handle`], calls `poll()` every frame and the
+//!   `act_*` methods on clicks. Nothing here blocks.
+//! * Worker thread (started by [`spawn`]): owns the blocking WebSocket and
+//!   runs the connect / login / heartbeat loop. Control commands go over
+//!   HTTP from the same worker, serialised, so they never interleave.
+
+pub mod ws;
+
+pub use ws::{read_frame, write_frame};
+
+use heater_core::protocol::{Op, OP_PART_UPDATE, OP_STATUS_PUSH};
+use heater_core::{Action, Cloud, Device, HeaterState, Session, TimeOfDay};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Seconds the vendor app waits between TCP connect and the login frame.
+const LOGIN_DELAY: Duration = Duration::from_millis(800);
+/// Heartbeat cadence (op 10, every 60 s).
+const HEARTBEAT: Duration = Duration::from_secs(60);
+/// A socket silent this long is considered dead.
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long an optimistic action may stay unconfirmed before we roll back.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
+/// Retry cadence when the cloud is unreachable or we are logged out.
+const RETRY: Duration = Duration::from_secs(3);
+
+/// Pushed from the worker to the UI whenever something worth redrawing
+/// happens. The UI drains this with [`Handle::poll`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The heater reported a new state (login reply or status push).
+    State(HeaterState),
+    /// Connection indicator changed.
+    Conn(Conn),
+    /// An action we sent was confirmed by the device (`ok`) or failed /
+    /// timed out (`message` carries the user-facing reason).
+    Done { ok: bool, message: String },
+    /// A login attempt finished.
+    LoggedIn(Result<DeviceInfo, String>),
+}
+
+/// Connection states the UI shows as a small indicator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Conn {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+impl Conn {
+    pub fn label(self) -> &'static str {
+        match self {
+            Conn::Disconnected => "已断开",
+            Conn::Connecting => "连接中",
+            Conn::Connected => "已连接",
+        }
+    }
+}
+
+/// What the settings sheet shows about the bound device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub model: String,
+    pub online: bool,
+}
+
+/// Everything the UI paints.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub conn: Conn,
+    pub device: Option<DeviceInfo>,
+    /// Last state the heater reported, or — while an action is in flight —
+    /// the state we *expect* it to report (optimistic).
+    pub state: Option<HeaterState>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    snap: Snapshot,
+    /// Id of the action currently in flight, if any.
+    inflight: Option<u64>,
+}
+
+/// Cheap clone handle to the runtime; the UI keeps one of these.
+pub struct Handle {
+    shared: Arc<Mutex<Shared>>,
+    tx: Sender<Msg>,
+    rx: Receiver<Event>,
+    next_id: Arc<Mutex<u64>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handle")
+            .field("alive", &self.alive.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+enum Msg {
+    Login { mobile: String, password: String },
+    /// Connect using a stored session (auto-login on launch).
+    Session(Session),
+    Action { id: u64, action: Action },
+    Logout,
+    Shutdown,
+}
+
+impl Handle {
+    /// Spawn the worker thread. Returns the UI-side handle.
+    pub fn spawn() -> Handle {
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker = Worker {
+            cloud: Cloud::new().expect("reqwest client"),
+            events: ev_tx,
+            shared: shared.clone(),
+            alive: alive.clone(),
+            rx,
+            session: None,
+            device: None,
+            optimistic: None,
+        };
+        let started = std::thread::Builder::new()
+            .name("heater-worker".into())
+            .spawn(move || worker.run());
+        if started.is_err() {
+            alive.store(false, Ordering::Release);
+        }
+        Handle { shared, tx, rx: ev_rx, next_id: Arc::new(Mutex::new(1)), alive }
+    }
+
+    /// A handle that never talks to the cloud: for screenshots and UI
+    /// previews. `state` is what the UI shows; `device` names the heater.
+    pub fn demo(state: HeaterState, device: Option<DeviceInfo>) -> Handle {
+        let (tx, _rx_keepalive) = std::sync::mpsc::channel::<Msg>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
+        // Nothing is ever sent on `ev_tx`, so `poll()` just drains empty.
+        drop(ev_tx);
+        let shared = Arc::new(Mutex::new(Shared {
+            snap: Snapshot { conn: Conn::Connected, device, state: Some(state) },
+            inflight: None,
+        }));
+        Handle { shared, tx, rx: ev_rx, next_id: Arc::new(Mutex::new(1)), alive: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// Non-blocking: the current view. Call every frame.
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.lock().unwrap().snap.clone()
+    }
+
+    /// Drain events since the last call. Non-blocking.
+    pub fn poll(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// True while the worker thread is alive.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Log in with phone + password. Result arrives as [`Event::LoggedIn`].
+    pub fn login(&self, mobile: &str, password: &str) {
+        let _ = self
+            .tx
+            .send(Msg::Login { mobile: mobile.trim().to_string(), password: password.to_string() });
+    }
+
+    /// Log out: drops the session, forgets the stored credential, closes the socket.
+    pub fn logout(&self) {
+        let _ = self.tx.send(Msg::Logout);
+    }
+
+    /// Switch the heater on or off.
+    pub fn act_power(&self, on: bool) {
+        self.send(Action::Power { on });
+    }
+
+    /// Set the target temperature (35–75 °C).
+    pub fn act_temp(&self, temp: u32) {
+        self.send(Action::SetTemp { temp });
+    }
+
+    /// Switch to a mode.
+    pub fn act_mode(&self, code: u32, temp: u32) {
+        self.send(Action::SwitchMode { code, temp });
+    }
+
+    /// Apply a whole reservation setup: which slots are on, their times and
+    /// temperatures. One command, sent as the design requires.
+    ///
+    /// `current_mask` is which slots the heater has switched on *right now*;
+    /// times are only written for slots that are off (the device refuses a
+    /// time change while a slot is on).
+    pub fn act_schedule(&self, slots: &[(TimeOfDay, u32, bool); 3], current_mask: u32) {
+        let mut mask = 0u32;
+        let mut times = Vec::new();
+        let mut temp: Option<u32> = None;
+        for (k, (time, t, on)) in slots.iter().enumerate() {
+            // Time is writable only while the slot is off on the device.
+            if current_mask & (1 << k) == 0 {
+                times.push((k as u8, *time));
+            }
+            if *on {
+                mask |= 1 << k;
+                if temp.is_none() {
+                    temp = Some(*t);
+                }
+            }
+        }
+        // The device has one temperature for the whole appointment mode: the
+        // first enabled slot's. With nothing enabled we still send something
+        // sane so the register keeps its last value.
+        let temp = temp.unwrap_or(42);
+        self.send(Action::Appointment { mask, temp, times });
+    }
+
+    fn send(&self, action: Action) {
+        let id = {
+            let mut g = self.next_id.lock().unwrap();
+            let id = *g;
+            *g += 1;
+            id
+        };
+        let _ = self.tx.send(Msg::Action { id, action });
+    }
+
+    /// Swap the state a demo handle shows (demo only).
+    pub fn demo_set(&self, state: HeaterState) {
+        self.shared.lock().unwrap().snap.state = Some(state);
+    }
+
+    /// Show no state at all (demo only) — e.g. the login page.
+    pub fn demo_clear(&self) {
+        self.shared.lock().unwrap().snap.state = None;
+    }
+}
+
+struct Worker {
+    cloud: Cloud,
+    events: Sender<Event>,
+    shared: Arc<Mutex<Shared>>,
+    alive: Arc<AtomicBool>,
+    rx: Receiver<Msg>,
+    session: Option<Session>,
+    device: Option<Device>,
+    /// Action in flight: id, what we sent, when, and what we hope to see.
+    optimistic: Option<(u64, Action, Instant)>,
+}
+
+/// A live socket plus when it last spoke.
+struct Link {
+    sock: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    device: Device,
+    last_rx: Instant,
+    last_hb: Instant,
+}
+
+impl Worker {
+    fn run(mut self) {
+        // Launch path: reuse a stored session if there is one.
+        match heater_core::store::load() {
+            Ok(Some(s)) => self.session = Some(s),
+            Ok(None) => {}
+            Err(e) => log::warn!("stored session unreadable: {e}"),
+        }
+        loop {
+            if !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            // Handle everything the UI asked for since last time.
+            match self.rx.recv_timeout(RETRY) {
+                Ok(Msg::Shutdown) => return,
+                Ok(msg) => {
+                    if !self.on_msg(msg) {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(_) => {}
+            }
+            let Some(session) = self.session.clone() else {
+                // Logged out: idle at "disconnected" until the user logs in.
+                self.set_conn(Conn::Disconnected);
+                continue;
+            };
+            self.with_link(&session);
+        }
+    }
+
+    fn set_conn(&self, conn: Conn) {
+        let mut g = self.shared.lock().unwrap();
+        if g.snap.conn != conn {
+            g.snap.conn = conn;
+            drop(g);
+            let _ = self.events.send(Event::Conn(conn));
+        }
+    }
+
+    /// Pull one message off the queue if one is there.
+    fn try_msg(&mut self) -> Option<Msg> {
+        match self.rx.try_recv() {
+            Ok(m) => Some(m),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Shutdown => return false,
+            Msg::Logout => {
+                let _ = heater_core::store::clear();
+                self.session = None;
+                self.device = None;
+                self.optimistic = None;
+                let mut g = self.shared.lock().unwrap();
+                g.snap = Snapshot::default();
+                g.inflight = None;
+            }
+            Msg::Login { mobile, password } => {
+                self.set_conn(Conn::Connecting);
+                let r = self
+                    .cloud
+                    .login(&mobile, &password, "")
+                    .and_then(|s| self.pick_device(&s).map(|d| (s, d)));
+                match r {
+                    Ok((s, d)) => {
+                        if let Err(e) = heater_core::store::save(&s) {
+                            log::warn!("cannot persist session: {e}");
+                        }
+                        let info = DeviceInfo { name: d.name.clone(), model: d.model.clone(), online: d.online };
+                        self.session = Some(s);
+                        self.device = Some(d);
+                        self.publish_device(info.clone());
+                        let _ = self.events.send(Event::LoggedIn(Ok(info)));
+                    }
+                    Err(e) => {
+                        self.set_conn(Conn::Disconnected);
+                        let _ = self.events.send(Event::LoggedIn(Err(friendly(e))));
+                    }
+                }
+            }
+            Msg::Session(s) => self.session = Some(s),
+            Msg::Action { id, action } => {
+                if self.send_action(id, &action) {
+                    self.optimistic = Some((id, action, Instant::now()));
+                }
+            }
+        }
+        true
+    }
+
+    /// The first bound device. This remote only manages one heater.
+    fn pick_device(&self, s: &Session) -> heater_core::Result<Device> {
+        let mut list = self.cloud.devices(s)?;
+        list.retain(|d| d.online || d.model.starts_with("E60"));
+        list.into_iter().next().ok_or_else(|| heater_core::Error::protocol("账号下没有绑定设备"))
+    }
+
+    fn publish_device(&self, info: DeviceInfo) {
+        self.shared.lock().unwrap().snap.device = Some(info);
+    }
+
+    fn publish_state(&self, state: &HeaterState) {
+        let mut g = self.shared.lock().unwrap();
+        g.snap.state = Some(state.clone());
+    }
+
+    /// Send a control command over HTTP. Returns true if the cloud took it.
+    fn send_action(&mut self, id: u64, action: &Action) -> bool {
+        let Some(session) = self.session.as_ref() else { return false };
+        let Some(device) = self.device.as_ref() else { return false };
+        let r = self.cloud.send_command(session, &device.id, &action.command());
+        match r {
+            Ok(()) => {
+                self.shared.lock().unwrap().inflight = Some(id);
+                // Optimistic: paint what we asked for until the device agrees.
+                if let Some(s) = self.shared.lock().unwrap().snap.state.clone() {
+                    self.publish_state(&apply_optimistic(&s, action));
+                }
+                true
+            }
+            Err(e) => {
+                self.shared.lock().unwrap().inflight = None;
+                let _ = self.events.send(Event::Done { ok: false, message: friendly(e) });
+                false
+            }
+        }
+    }
+}
+
+impl Worker {
+    /// Open a socket, log in, and pump it until it dies. Returns when the
+    /// link is gone (the outer loop reconnects) or the worker is told to stop.
+    fn with_link(&mut self, session: &Session) {
+        self.set_conn(Conn::Connecting);
+        // autoLogin must run right before the socket connects, else `Error 1102`.
+        let session = match self.cloud.auto_login(session) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("autoLogin failed: {e}");
+                self.set_conn(Conn::Disconnected);
+                std::thread::sleep(RETRY);
+                return;
+            }
+        };
+        let url = self.cloud.ws_url(&session);
+        let sock = match connect_with_timeout(&url) {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("ws connect failed: {e}");
+                self.set_conn(Conn::Disconnected);
+                std::thread::sleep(RETRY);
+                return;
+            }
+        };
+        let mut link = match self.device.take() {
+            Some(d) => Link { sock, device: d, last_rx: Instant::now(), last_hb: Instant::now() },
+            None => {
+                // No device yet (e.g. the session was restored from storage):
+                // fetch the list before the socket so we know what to ask.
+                match self.pick_device(&session) {
+                    Ok(d) => {
+                        let info = DeviceInfo { name: d.name.clone(), model: d.model.clone(), online: d.online };
+                        self.publish_device(info);
+                        Link { sock, device: d, last_rx: Instant::now(), last_hb: Instant::now() }
+                    }
+                    Err(e) => {
+                        log::warn!("no device: {e}");
+                        self.set_conn(Conn::Disconnected);
+                        std::thread::sleep(RETRY);
+                        return;
+                    }
+                }
+            }
+        };
+        self.device = Some(link.device.clone());
+
+        // The vendor app waits a moment before the login frame.
+        std::thread::sleep(LOGIN_DELAY);
+        let login = serde_json::json!({ "Id": session.uuid, "Token": session.token });
+        if write_frame(&mut link.sock, Op::Login.as_u8(), &login.to_string()).is_err() {
+            self.set_conn(Conn::Disconnected);
+            return;
+        }
+
+        loop {
+            if !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            // 1. UI requests.
+            while let Some(msg) = self.try_msg() {
+                if !self.on_msg(msg) {
+                    return;
+                }
+            }
+            if self.session.is_none() {
+                // Logged out while connected.
+                self.set_conn(Conn::Disconnected);
+                return;
+            }
+            // 2. In-flight action timed out?
+            self.expire_action();
+            // 3. Heartbeat.
+            if link.last_hb.elapsed() >= HEARTBEAT {
+                let _ = write_frame(&mut link.sock, Op::Heartbeat.as_u8(), "{}");
+                link.last_hb = Instant::now();
+            }
+            // 4. Read one frame (100 ms budget).
+            match read_frame(&mut link.sock) {
+                Ok(Some((op, text))) => {
+                    link.last_rx = Instant::now();
+                    self.on_frame(op, &text);
+                }
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+            if link.last_rx.elapsed() > READ_TIMEOUT {
+                log::warn!("socket silent for {READ_TIMEOUT:?}, reconnecting");
+                break;
+            }
+        }
+        self.device = Some(link.device.clone());
+        self.set_conn(Conn::Disconnected);
+        std::thread::sleep(RETRY);
+    }
+
+    fn on_frame(&mut self, op: u8, text: &str) {
+        let v: serde_json::Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let Some(device) = self.device.clone() else { return };
+        // op 0 = login reply (carries Devices[]), op 34 = status push (carries
+        // Devices[] or a single Device), op 10 = heartbeat echo.
+        if op == Op::Login.as_u8() || op == OP_STATUS_PUSH || op == OP_PART_UPDATE {
+            let states = extract_states(&v, &device.id);
+            if !states.is_empty() {
+                self.set_conn(Conn::Connected);
+                self.on_state(states[0].clone());
+            } else if op == Op::Login.as_u8() && v.get("Code").and_then(|c| c.as_i64()) != Some(0) {
+                // Login refused — the token is probably stale. Force a real login.
+                log::warn!("ws login refused: {text}");
+                self.shared.lock().unwrap().snap.state = None;
+            }
+        }
+    }
+
+    fn on_state(&mut self, state: HeaterState) {
+        // Confirm the in-flight action if the report agrees with it.
+        let inflight = self.shared.lock().unwrap().inflight;
+        if let Some(id) = inflight {
+            if let Some((aid, action, _)) = self.optimistic.as_ref() {
+                if *aid == id && action_agrees(action, &state) {
+                    self.shared.lock().unwrap().inflight = None;
+                    self.optimistic = None;
+                    let _ = self.events.send(Event::Done { ok: true, message: String::new() });
+                }
+            }
+        }
+        self.publish_state(&state);
+    }
+
+    fn expire_action(&mut self) {
+        let inflight = self.shared.lock().unwrap().inflight;
+        let Some(id) = inflight else { return };
+        let Some((aid, _, at)) = self.optimistic.as_ref() else { return };
+        if *aid != id || at.elapsed() < CONFIRM_WINDOW {
+            return;
+        }
+        // Timed out: roll back to the last real report is not possible (we
+        // overwrote it with the optimistic one), so just drop the flag and
+        // tell the UI. The next report will paint the truth.
+        self.shared.lock().unwrap().inflight = None;
+        self.optimistic = None;
+        let _ = self.events.send(Event::Done { ok: false, message: "设备未响应".into() });
+    }
+}
+
+/// Does the device's report already reflect `action`?
+fn action_agrees(action: &Action, s: &HeaterState) -> bool {
+    match action {
+        Action::Power { on } => s.power == *on,
+        Action::SetTemp { temp } => s.target_temp == *temp,
+        Action::SwitchMode { code, temp } => s.mode_code == *code && s.target_temp == *temp,
+        Action::Appointment { mask, temp, .. } => {
+            s.appointment_active && s.book_mask == *mask && s.target_temp == *temp
+        }
+        Action::SlotTime { k, time } => s.schedule.slots[*k as usize] == Some(*time),
+    }
+}
+
+/// Pull every `{DeviceId, Status[]}` out of a login reply or status push.
+fn extract_states(v: &serde_json::Value, device_id: &str) -> Vec<HeaterState> {
+    let mut out = Vec::new();
+    let arr = v
+        .get("Devices")
+        .or_else(|| v.get("devices"))
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for d in &arr {
+        let id = d.get("DeviceId").or_else(|| d.get("deviceId")).and_then(|x| x.as_str()).unwrap_or("");
+        if id != device_id {
+            continue;
+        }
+        if let Some(st) = d.get("Status").or_else(|| d.get("status")).and_then(|x| x.as_array()) {
+            let nums: Vec<u32> = st.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
+            if !nums.is_empty() {
+                out.push(HeaterState::from_status(&nums));
+            }
+        }
+    }
+    out
+}
+
+/// `wss://host:2301/ws` with a read timeout on the underlying TCP stream, so
+/// the worker can wake up every 100 ms for housekeeping.
+type WsStream = tungstenite::stream::MaybeTlsStream<std::net::TcpStream>;
+
+fn connect_with_timeout(url: &str) -> Result<tungstenite::WebSocket<WsStream>, String> {
+    // `tungstenite::connect` sets no timeout; build the handshake ourselves
+    // so we can set one on the TCP socket before TLS runs over it.
+    use std::net::ToSocketAddrs;
+    let parsed: tungstenite::http::Uri = url.parse().map_err(|e| format!("bad url {url}: {e}"))?;
+    let host = parsed.host().ok_or("no host")?;
+    let port = parsed.port_u16().unwrap_or(2301);
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("dns {host}: {e}"))?
+        .next()
+        .ok_or("dns: no address")?;
+    let tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("tcp {host}:{port}: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(|e| format!("timeout: {e}"))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("timeout: {e}"))?;
+    tcp.set_nodelay(true).ok();
+    let stream = tungstenite::client_tls(url, tcp)
+        .map(|(s, _)| s)
+        .map_err(|e| format!("tls/handshake: {e}"))?;
+    Ok(stream)
+}
+
+/// What the heater should report shortly after `action` lands. Only the
+/// registers the action touches are changed.
+fn apply_optimistic(s: &HeaterState, action: &Action) -> HeaterState {
+    let mut n = s.clone();
+    match action {
+        Action::Power { on } => {
+            n.power = *on;
+            if !*on {
+                n.status[heater_core::protocol::reg::STATE] = 0;
+            }
+        }
+        Action::SetTemp { temp } => {
+            n.target_temp = (*temp).clamp(heater_core::protocol::TEMP_MIN, heater_core::protocol::TEMP_MAX);
+            n.power = true;
+        }
+        Action::SwitchMode { code, temp } => {
+            n.power = true;
+            n.mode_code = *code;
+            n.mode_label = heater_core::protocol::reported_mode(*code).to_string();
+            n.appointment_active = false;
+            n.book_mask = 0;
+            n.target_temp = *temp;
+        }
+        Action::Appointment { mask, temp, times } => {
+            n.power = true;
+            n.mode_code = heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE;
+            n.mode_label = "预约中".to_string();
+            n.appointment_active = true;
+            n.book_mask = *mask & 0b111;
+            n.target_temp = (*temp).clamp(heater_core::protocol::TEMP_MIN, heater_core::protocol::TEMP_MAX);
+            for (k, t) in times {
+                if let Some(slot) = n.schedule.slots.get_mut(*k as usize) {
+                    *slot = Some(*t);
+                }
+            }
+        }
+        Action::SlotTime { k, time } => {
+            if let Some(slot) = n.schedule.slots.get_mut(*k as usize) {
+                *slot = Some(*time);
+            }
+        }
+    }
+    n
+}
+
+/// Turn a core error into a one-line reason the UI can show as a toast.
+pub fn friendly(e: heater_core::Error) -> String {
+    match e {
+        heater_core::Error::Network(_) => "网络不可用".into(),
+        heater_core::Error::Api(code, msg) => {
+            if msg.contains("密码") || msg.contains("账号") {
+                "账号或密码错误".into()
+            } else if code == 409 {
+                "需要图形验证码，暂不支持".into()
+            } else {
+                format!("服务器拒绝（{code}）")
+            }
+        }
+        heater_core::Error::Captcha { .. } => "需要图形验证码，暂不支持".into(),
+        heater_core::Error::Protocol(m) => format!("协议异常：{m}"),
+        heater_core::Error::Storage(m) => format!("凭据存储异常：{m}"),
+    }
+}

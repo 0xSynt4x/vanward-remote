@@ -1,0 +1,12 @@
+[package]
+name = "heater-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Connection management + state machine shared by the heater remote's UI shells"
+license = "MIT"
+
+[dependencies]
+heater-core = { path = "../core" }
+log = "0.4"
+serde_json = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
