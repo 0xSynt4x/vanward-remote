@@ -483,25 +483,6 @@ pub fn text_at(
     w
 }
 
-/// `text_at` with horizontally condensed CJK (mode row labels).
-#[allow(clippy::too_many_arguments)]
-pub fn text_at_x(
-    px: &mut Pixmap,
-    s: &str,
-    size: f32,
-    family: Family,
-    pos: Pos,
-    anchor: Anchor,
-    color: Color,
-    ppp: f32,
-    x_factor: f32,
-) -> f32 {
-    let line = text::shape_x(crate::canvas::fonts(), s, size, family, x_factor);
-    let w = line.advance;
-    text::draw_centered(px, &line, pos, anchor, color, ppp);
-    w
-}
-
 /// Colour as it should look when the heater is off: desaturated and faded
 /// (CSS `opacity:.38; filter:saturate(.4)` on meters/modes).
 pub fn off_fade(color: Color, a_off: f32) -> Color {
@@ -543,6 +524,7 @@ pub fn panel(px: &mut Pixmap, app: &App, ppp: f32) {
         cards::meters(px, app, ppp);
         modes::row(px, app, ppp);
         power::button(px, app, ppp);
+        modes::tooltip(px, app, ppp);
         mark("cards+modes");
         topbar::draw(px, app, ppp);
         sheets::overlay(px, app, ppp);

@@ -88,7 +88,7 @@ pub struct Line {
 thread_local! {
     /// Shaped lines by (text, size, family): the panel redraws the same
     /// labels every animation frame, and shaping walks outline bounds.
-    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family, u32), std::rc::Rc<Line>>> =
+    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family), std::rc::Rc<Line>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Rasterised glyph coverage by (family, glyph, scale, sub-pixel offset).
     static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<(Family, u16, u32, i32, i32), std::rc::Rc<GlyphBitmap>>> =
@@ -105,24 +105,11 @@ struct GlyphBitmap {
 
 /// Shape `text` at `size` px. `primary` picks the Latin face. Cached.
 pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> std::rc::Rc<Line> {
-    shape_x(fonts, text, size, primary, 1.0)
-}
-
-/// Like `shape`, but CJK glyphs are horizontally condensed by `x_factor`
-/// (advance and outline). For the 4-character mode label in a 43 px cell:
-/// full-width glyphs at a legible height cannot fit otherwise.
-pub fn shape_x(
-    fonts: &Fonts,
-    text: &str,
-    size: f32,
-    primary: Family,
-    x_factor: f32,
-) -> std::rc::Rc<Line> {
-    let key = (text.to_string(), size.to_bits(), primary, x_factor.to_bits());
+    let key = (text.to_string(), size.to_bits(), primary);
     if let Some(l) = LINE_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return l;
     }
-    let line = std::rc::Rc::new(shape_uncached(fonts, text, size, primary, x_factor));
+    let line = std::rc::Rc::new(shape_uncached(fonts, text, size, primary));
     LINE_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() > 512 {
@@ -133,7 +120,7 @@ pub fn shape_x(
     line
 }
 
-fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family, x_factor: f32) -> Line {
+fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line {
     let scale = PxScale { x: size, y: size };
     let mut glyphs = Vec::new();
     let mut x = 0.0f32;
@@ -147,9 +134,8 @@ fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family, x_facto
             Family::Num => NUM_SIZE_FACTOR,
             Family::NumLight => 1.0,
         };
-        let xf = if fam == Family::Cjk { x_factor } else { 1.0 };
         let glyph_scale = ab_glyph::PxScale {
-            x: scale.x * factor * xf,
+            x: scale.x * factor,
             y: scale.y * factor,
         };
         let sf = font.as_scaled(glyph_scale);
