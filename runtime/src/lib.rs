@@ -124,6 +124,9 @@ pub struct Handle {
     rx: Receiver<Event>,
     next_id: Arc<Mutex<u64>>,
     alive: Arc<AtomicBool>,
+    /// Demo handles record every action instead of sending it, so UI
+    /// tests can assert exactly how many commands an interaction made.
+    recorded: Option<Arc<Mutex<Vec<Action>>>>,
 }
 
 impl std::fmt::Debug for Handle {
@@ -178,6 +181,7 @@ impl Handle {
             rx: ev_rx,
             next_id: Arc::new(Mutex::new(1)),
             alive,
+            recorded: None,
         }
     }
 
@@ -202,7 +206,16 @@ impl Handle {
             rx: ev_rx,
             next_id: Arc::new(Mutex::new(1)),
             alive: Arc::new(AtomicBool::new(true)),
+            recorded: Some(Arc::new(Mutex::new(Vec::new()))),
         }
+    }
+
+    /// Actions a demo handle was asked to send, in order (demo only).
+    pub fn demo_actions(&self) -> Vec<Action> {
+        self.recorded
+            .as_ref()
+            .map(|r| r.lock().unwrap().clone())
+            .unwrap_or_default()
     }
 
     /// Non-blocking: the current view. Call every frame.
@@ -315,6 +328,9 @@ impl Handle {
     }
 
     fn send(&self, action: Action) {
+        if let Some(r) = &self.recorded {
+            r.lock().unwrap().push(action.clone());
+        }
         let id = {
             let mut g = self.next_id.lock().unwrap();
             let id = *g;
@@ -605,8 +621,15 @@ impl Worker {
             if !self.alive.load(Ordering::Acquire) {
                 return;
             }
-            // 1. UI requests.
+            // 1. UI requests. Drain the whole queue and coalesce first:
+            // while one HTTP command was in flight, rapid clicks may have
+            // queued several more; only the latest of each kind is worth
+            // sending to a heater that beeps at every command.
+            let mut batch = Vec::new();
             while let Some(msg) = self.try_msg() {
+                batch.push(msg);
+            }
+            for msg in coalesce_msgs(batch) {
                 if !self.on_msg(msg) {
                     return;
                 }
@@ -729,6 +752,63 @@ impl Worker {
             message: "设备未响应".into(),
         });
     }
+}
+
+/// Collapse queued commands that a later command makes pointless:
+/// only the newest `SetTemp` in the batch is sent, and consecutive
+/// power/mode commands keep only the last. Appointment sequences (the
+/// three-step reservation setup) and everything else pass through
+/// untouched, in order.
+fn coalesce_msgs(msgs: Vec<Msg>) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::new();
+    for msg in msgs {
+        if let Msg::Action { action, .. } = &msg {
+            match action {
+                Action::SetTemp { .. } => out.retain(|m| {
+                    !matches!(
+                        m,
+                        Msg::Action {
+                            action: Action::SetTemp { .. },
+                            ..
+                        }
+                    )
+                }),
+                Action::Power { .. }
+                    if matches!(
+                        out.last(),
+                        Some(Msg::Action {
+                            action: Action::Power { .. },
+                            ..
+                        })
+                    ) =>
+                {
+                    out.pop();
+                }
+                Action::SwitchMode { .. }
+                    if matches!(
+                        out.last(),
+                        Some(Msg::Action {
+                            action: Action::SwitchMode { .. },
+                            ..
+                        })
+                    ) =>
+                {
+                    out.pop();
+                }
+                Action::Appointment { .. }
+                    if matches!(
+                        out.last(),
+                        Some(Msg::Action { action: prev, .. }) if prev == action
+                    ) =>
+                {
+                    out.pop();
+                }
+                _ => {}
+            }
+        }
+        out.push(msg);
+    }
+    out
 }
 
 /// Does the device's report already reflect `action`?
@@ -948,6 +1028,68 @@ mod tests {
         let s = extract_states(&v, "dev-1");
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].target_temp, 75);
+    }
+
+    fn actions_of(msgs: Vec<Msg>) -> Vec<Action> {
+        msgs.into_iter()
+            .filter_map(|m| match m {
+                Msg::Action { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn act(id: u64, action: Action) -> Msg {
+        Msg::Action { id, action }
+    }
+
+    #[test]
+    fn coalesce_keeps_only_latest_temp() {
+        let out = coalesce_msgs(vec![
+            act(1, Action::SetTemp { temp: 51 }),
+            act(2, Action::SetTemp { temp: 55 }),
+            act(3, Action::SetTemp { temp: 70 }),
+        ]);
+        assert_eq!(actions_of(out), vec![Action::SetTemp { temp: 70 }]);
+    }
+
+    #[test]
+    fn coalesce_consecutive_power_and_mode_keep_last() {
+        let out = coalesce_msgs(vec![
+            act(1, Action::Power { on: true }),
+            act(2, Action::Power { on: false }),
+            act(3, Action::SwitchMode { code: 1, temp: 42 }),
+            act(4, Action::SwitchMode { code: 3, temp: 42 }),
+            act(5, Action::SetTemp { temp: 60 }),
+        ]);
+        assert_eq!(
+            actions_of(out),
+            vec![
+                Action::Power { on: false },
+                Action::SwitchMode { code: 3, temp: 42 },
+                Action::SetTemp { temp: 60 },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_preserves_appointment_sequence() {
+        let seq = vec![
+            Action::Appointment { mask: 0, temp: 45, times: Vec::new() },
+            Action::Appointment {
+                mask: 0,
+                temp: 45,
+                times: vec![(0, TimeOfDay { hour: 7, minute: 0 })],
+            },
+            Action::Appointment { mask: 1, temp: 45, times: Vec::new() },
+        ];
+        let msgs: Vec<Msg> = seq
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, a)| act(i as u64 + 1, a))
+            .collect();
+        assert_eq!(actions_of(coalesce_msgs(msgs)), seq);
     }
 
     /// op 35 only says "something changed" and carries no Status.
