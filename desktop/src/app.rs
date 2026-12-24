@@ -24,8 +24,16 @@ pub enum Heat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
     pub time: TimeOfDay,
-    pub temp: u32,
     pub on: bool,
+}
+
+/// Reservation setup: three slot times/switches plus one unified
+/// temperature (the device has a single appointment temperature
+/// register, so per-slot temperatures were a fiction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReserveSetup {
+    pub slots: [Slot; 3],
+    pub temp: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +58,16 @@ pub struct WheelDrag {
     pub y0: f32,
     /// Column value at press.
     pub value0: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModePreview {
+    mode: ModeId,
+    /// Expected slot mask / temperature for 预约 (0 / 42 for 普通).
+    mask: u32,
+    temp: u32,
+    /// App time the setup was confirmed.
+    since: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,11 +145,11 @@ pub struct App {
     pub sheet: Option<Sheet>,
     pub sheet_t: f32,
     sheet_prev: Option<Sheet>,
-    pub draft: Option<[Slot; 3]>,
+    pub draft: Option<ReserveSetup>,
     /// Reservation slots as saved on this machine — the source of truth.
     /// Device registers are only readable in appointment mode; outside it
     /// the firmware recycles them as a clock (the vendor app's bug).
-    pub saved_slots: [Slot; 3],
+    pub saved_setup: ReserveSetup,
     pub sw_anim: [f32; 3],
     pub wheel_h: f32,
     pub wheel_m: f32,
@@ -151,6 +169,12 @@ pub struct App {
     /// agrees (optimistic display) or the confirm window lapses.
     preview_committed: bool,
     preview_commit_t: f32,
+    /// Optimistic mode after confirming a reservation setup: the icon
+    /// lights 预约 (or 普通 when all slots are off) immediately, and a
+    /// stale/intermediate device report cannot bounce it back. Cleared
+    /// when the device report agrees, on failure, or after the confirm
+    /// window — same pattern as the temperature preview.
+    mode_preview: Option<ModePreview>,
     pub phone: String,
     pub password: String,
     pub login_err: String,
@@ -204,7 +228,7 @@ impl App {
             sheet_t: 0.0,
             sheet_prev: None,
             draft: None,
-            saved_slots: crate::persist::load_slots(),
+            saved_setup: crate::persist::load_setup(),
             sw_anim: [0.0; 3],
             wheel_h: 7.0,
             wheel_m: 0.0,
@@ -215,6 +239,7 @@ impl App {
             preview_deadline: None,
             preview_committed: false,
             preview_commit_t: 0.0,
+            mode_preview: None,
             phone: String::new(),
             password: String::new(),
             login_err: String::new(),
@@ -271,8 +296,8 @@ impl App {
             }
             "reserve-sheet" | "time" => {
                 self.view = View::Main;
-                self.draft = Some(self.saved_slots);
-                self.sw_anim = self.saved_slots.map(|s| if s.on { 1.0 } else { 0.0 });
+                self.draft = Some(self.saved_setup);
+                self.sw_anim = self.saved_setup.slots.map(|s| if s.on { 1.0 } else { 0.0 });
                 if demo == "time" {
                     self.wheel_h = 19.0;
                     self.wheel_m = 30.0;
@@ -344,6 +369,9 @@ impl App {
     }
 
     pub fn current_mode(&self) -> Option<ModeId> {
+        if let Some(p) = self.mode_preview {
+            return Some(p.mode);
+        }
         let s = self.state()?;
         if s.appointment_active || s.mode_code == heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE {
             return Some(ModeId::Reserve);
@@ -388,27 +416,28 @@ impl App {
         self.t < self.adjusting_until
     }
 
-    /// Slots as the device reports them. Only meaningful while appointment
+    /// Setup as the device reports it. Only meaningful while appointment
     /// mode is active — outside it the registers hold the clock.
-    pub fn reported_slots(&self) -> Option<[Slot; 3]> {
+    pub fn reported_setup(&self) -> Option<ReserveSetup> {
         let s = self.state()?;
         if !s.appointment_active {
             return None;
         }
-        Some(std::array::from_fn(|k| Slot {
-            time: s.schedule.slots[k].unwrap_or(self.saved_slots[k].time),
-            temp: self.saved_slots[k].temp,
-            on: s.book_mask & (1 << k) != 0,
-        }))
+        Some(ReserveSetup {
+            slots: std::array::from_fn(|k| Slot {
+                time: s.schedule.slots[k].unwrap_or(self.saved_setup.slots[k].time),
+                on: s.book_mask & (1 << k) != 0,
+            }),
+            temp: s.target_temp.clamp(35, 75),
+        })
     }
 
-    pub fn next_slot(&self) -> Option<(TimeOfDay, u32)> {
-        let slots = self.draft.unwrap_or(self.saved_slots);
-        slots
-            .iter()
-            .filter(|s| s.on)
-            .map(|s| (s.time, s.temp))
-            .min_by_key(|(t, _)| (t.hour, t.minute))
+    /// Next upcoming reservation: earliest enabled slot still ahead
+    /// today, else tomorrow's earliest. Returns (time, unified temp,
+    /// is_tomorrow).
+    pub fn next_slot(&self) -> Option<(TimeOfDay, u32, bool)> {
+        let setup = self.draft.unwrap_or(self.saved_setup);
+        next_slot_at(&setup, now_time_of_day())
     }
 
     /// Ring box in panel points.
@@ -489,6 +518,7 @@ impl App {
 
     pub fn switch_mode(&mut self, m: ModeId) {
         self.clear_preview();
+        self.mode_preview = None;
         if m == ModeId::Reserve {
             self.open_reserve();
             return;
@@ -504,6 +534,7 @@ impl App {
 
     pub fn toggle_power(&mut self) {
         self.clear_preview();
+        self.mode_preview = None;
         let on = !self.state().map(|s| s.power).unwrap_or(false);
         self.rt.act_power(on);
         self.toast(if on { "已开机" } else { "已关机" });
@@ -515,14 +546,14 @@ impl App {
             // readable: adopt any change made from the phone app into the
             // local copy. Otherwise show the local copy untouched — never
             // the clock garbage the registers hold in other modes.
-            if let Some(reported) = self.reported_slots() {
-                if reported != self.saved_slots {
-                    self.saved_slots = reported;
-                    crate::persist::save_slots(&self.saved_slots);
+            if let Some(reported) = self.reported_setup() {
+                if reported != self.saved_setup {
+                    self.saved_setup = reported;
+                    crate::persist::save_setup(&self.saved_setup);
                 }
             }
-            self.draft = Some(self.saved_slots);
-            self.sw_anim = self.saved_slots.map(|s| if s.on { 1.0 } else { 0.0 });
+            self.draft = Some(self.saved_setup);
+            self.sw_anim = self.saved_setup.slots.map(|s| if s.on { 1.0 } else { 0.0 });
             self.sheet = Some(Sheet::Reserve);
             self.needs_redraw = true;
         }
@@ -530,15 +561,15 @@ impl App {
 
     pub fn open_time_picker(&mut self, k: usize) {
         let Some(d) = self.draft.as_ref() else { return };
-        if d[k].on {
+        if d.slots[k].on {
             self.toast("先关闭该预约才能改时间");
             return;
         }
-        self.wheel_h = d[k].time.hour as f32;
-        self.wheel_m = d[k].time.minute as f32;
+        self.wheel_h = d.slots[k].time.hour as f32;
+        self.wheel_m = d.slots[k].time.minute as f32;
         self.sheet = Some(Sheet::Time {
             slot: k,
-            pick: d[k].time,
+            pick: d.slots[k].time,
         });
         self.needs_redraw = true;
     }
@@ -552,12 +583,27 @@ impl App {
         // Save locally first, then re-send the whole setup: entering
         // appointment mode always rewrites every slot time from the local
         // copy, so switching modes can never scramble them.
-        self.saved_slots = draft;
-        crate::persist::save_slots(&self.saved_slots);
-        let slots: [(TimeOfDay, u32, bool); 3] =
-            std::array::from_fn(|k| (draft[k].time, draft[k].temp, draft[k].on));
-        self.rt.act_schedule(&slots);
+        self.saved_setup = draft;
+        crate::persist::save_setup(&self.saved_setup);
+        let slots: [(TimeOfDay, bool); 3] =
+            std::array::from_fn(|k| (draft.slots[k].time, draft.slots[k].on));
+        // Light the icon now, before HTTP returns; stale reports must not
+        // bounce it back to the previous mode (the reported race).
+        let mut mask = 0u32;
+        for (k, slot) in draft.slots.iter().enumerate() {
+            if slot.on {
+                mask |= 1 << k;
+            }
+        }
+        self.mode_preview = Some(ModePreview {
+            mode: if mask == 0 { ModeId::Normal } else { ModeId::Reserve },
+            mask,
+            temp: draft.temp,
+            since: self.t,
+        });
+        self.rt.act_schedule(&slots, draft.temp);
         let on: Vec<String> = draft
+            .slots
             .iter()
             .filter(|s| s.on)
             .map(|s| s.time.to_string())
@@ -600,6 +646,7 @@ impl App {
 
     pub fn logout(&mut self) {
         self.clear_preview();
+        self.mode_preview = None;
         self.sheet = None;
         self.rt.logout();
         self.view = View::Login;
@@ -618,6 +665,10 @@ impl App {
         if self.pressed == Some(Hit::Ring) {
             let c = self.ring_rect().center();
             self.ring_drag_to((p.x - c.x, p.y - c.y));
+            changed = true;
+        }
+        if self.pressed == Some(Hit::ReserveTempSlider) {
+            self.slider_drag_to(p);
             changed = true;
         }
         if let Some(Sheet::Time { .. }) = self.sheet {
@@ -665,6 +716,7 @@ impl App {
                         let c = self.ring_rect().center();
                         self.ring_drag_to((p.x - c.x, p.y - c.y));
                     }
+                    Hit::ReserveTempSlider => self.slider_drag_to(p),
                     Hit::Mode(i) => self.a_mode_press[i] = 1.0,
                     Hit::Power => self.a_power_press = 1.0,
                     Hit::WheelHour => {
@@ -733,29 +785,18 @@ impl App {
             Hit::ReserveConfirm => self.confirm_reserve(),
             Hit::SlotTime(k) => {
                 if let Some(d) = self.draft.as_ref() {
-                    if d[k].on {
+                    if d.slots[k].on {
                         self.toast("先关闭该预约才能改时间");
                     } else {
                         self.open_time_picker(k);
                     }
                 }
             }
-            Hit::SlotDec(k) | Hit::SlotInc(k) => {
-                if let Some(d) = self.draft.as_mut() {
-                    if !d[k].on {
-                        let one = if matches!(h, Hit::SlotInc(_)) {
-                            1u32
-                        } else {
-                            u32::MAX
-                        };
-                        d[k].temp = d[k].temp.wrapping_add(one).clamp(35, 75);
-                    }
-                }
-            }
+            Hit::ReserveTempSlider => {} // handled on press/drag, draft only
             Hit::SlotSwitch(k) => {
                 if let Some(d) = self.draft.as_mut() {
-                    d[k].on = !d[k].on;
-                    self.sw_anim[k] = if d[k].on { 0.0 } else { 1.0 };
+                    d.slots[k].on = !d.slots[k].on;
+                    self.sw_anim[k] = if d.slots[k].on { 0.0 } else { 1.0 };
                 }
             }
             Hit::TimeOk => {
@@ -765,7 +806,7 @@ impl App {
                         minute: self.wheel_m.round() as u8,
                     };
                     if let Some(d) = self.draft.as_mut() {
-                        d[slot].time = t;
+                        d.slots[slot].time = t;
                     }
                     self.sheet = Some(Sheet::Reserve);
                 }
@@ -781,6 +822,20 @@ impl App {
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
+        if let Some(Sheet::Reserve) = self.sheet {
+            if self
+                .cursor
+                .map_or(false, |p| hit::test(self, p) == Some(Hit::ReserveTempSlider))
+            {
+                if let Some(d) = self.draft.as_mut() {
+                    let step = if dy > 0.0 { -1i32 } else { 1 };
+                    d.temp = (d.temp as i32 + step).clamp(35, 75) as u32;
+                }
+                self.needs_redraw = true;
+                return true;
+            }
+            return false;
+        }
         if let Some(Sheet::Time { .. }) = self.sheet {
             if let Some(p) = self.cursor {
                 if hit::test(self, p).map_or(false, |h| matches!(h, Hit::WheelHour | Hit::WheelMin))
@@ -867,6 +922,17 @@ impl App {
         changed
     }
 
+    /// Unified-temperature slider: update the draft only; the command
+    /// goes out on 确认, like the rest of the sheet.
+    fn slider_drag_to(&mut self, p: Pos) {
+        let Some(sheet) = self.sheet_rect() else { return };
+        let track = hit::reserve_temp_track(hit::reserve_temp_row(sheet));
+        if let Some(d) = self.draft.as_mut() {
+            d.temp = hit::temp_from_slider_x(track, p.x);
+        }
+        self.needs_redraw = true;
+    }
+
     /// Ring drag: pointer at `v` relative to the ring centre.
     ///
     /// Design rule: 35℃ at 12 o'clock, clockwise a full turn to 75℃. Past
@@ -910,6 +976,8 @@ impl App {
                 if self.preview_committed {
                     self.clear_preview();
                 }
+                // Roll the optimistic mode icon back to the device truth.
+                self.mode_preview = None;
                 self.toast(message)
             }
             Event::Done { ok: true, .. } => {}
@@ -951,6 +1019,18 @@ impl App {
             // then fall back to whatever the device reports.
             if agreed || self.t - self.preview_commit_t > 4.5 {
                 self.clear_preview();
+            }
+        }
+        if let Some(p) = self.mode_preview {
+            let agreed = self.state().map_or(false, |s| match p.mode {
+                ModeId::Reserve => {
+                    s.appointment_active && s.book_mask == p.mask && s.target_temp == p.temp
+                }
+                _ => !s.appointment_active && s.mode_code == p.mode.code(),
+            });
+            if agreed || self.t - p.since > 4.5 {
+                self.mode_preview = None;
+                self.needs_redraw = true;
             }
         }
         if self.view == View::Login
@@ -1114,7 +1194,7 @@ impl App {
             for k in 0..3 {
                 busy |= ease(
                     &mut self.sw_anim[k],
-                    if d[k].on { 1.0 } else { 0.0 },
+                    if d.slots[k].on { 1.0 } else { 0.0 },
                     dt * 2.2,
                 );
             }
@@ -1142,7 +1222,7 @@ impl App {
         };
         busy |= ease_c(&mut self.a_conn, conn_col, dt);
 
-        busy |= self.adjusting() || self.preview_deadline.is_some();
+        busy |= self.adjusting() || self.preview_deadline.is_some() || self.mode_preview.is_some();
         self.animating = busy;
         if busy {
             self.needs_redraw = true;
@@ -1190,9 +1270,13 @@ impl App {
         }
         if self.current_mode() == Some(ModeId::Reserve) {
             return match self.next_slot() {
-                Some((t, temp)) => vec![
+                Some((t, temp, tomorrow)) => vec![
                     (
-                        format!("{t} ·"),
+                        if tomorrow {
+                            format!("明天 {t} ·")
+                        } else {
+                            format!("{t} ·")
+                        },
                         Color::from_rgba8(0xC4, 0xD4, 0xE4, 255),
                         true,
                     ),
@@ -1235,7 +1319,13 @@ impl App {
         };
         if m == ModeId::Reserve {
             return match self.next_slot() {
-                Some((t, temp)) => format!("预约 · {t} · {temp}℃"),
+                Some((t, temp, tomorrow)) => {
+                    if tomorrow {
+                        format!("预约 · 明天 {t} · {temp}℃")
+                    } else {
+                        format!("预约 · {t} · {temp}℃")
+                    }
+                }
                 None => "预约".into(),
             };
         }
@@ -1255,7 +1345,7 @@ impl App {
     pub fn sheet_rect(&self) -> Option<Rect> {
         self.sheet.as_ref().map(|s| {
             let h = match s {
-                Sheet::Reserve => 220.0,
+                Sheet::Reserve => 292.0,
                 Sheet::Time { .. } => 272.0,
                 Sheet::Settings => 172.0,
             };
@@ -1269,6 +1359,65 @@ pub fn ease_out_back(t: f32) -> f32 {
     let c1 = 1.2f32;
     let c3 = c1 + 1.0;
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+/// Pure next-slot calculation (injectable clock for tests): earliest
+/// enabled slot strictly after `now` today, else tomorrow's earliest.
+pub fn next_slot_at(setup: &ReserveSetup, now: TimeOfDay) -> Option<(TimeOfDay, u32, bool)> {
+    let mins = |t: TimeOfDay| t.hour as u32 * 60 + t.minute as u32;
+    let enabled: Vec<TimeOfDay> = setup
+        .slots
+        .iter()
+        .filter(|s| s.on)
+        .map(|s| s.time)
+        .collect();
+    if let Some(t) = enabled.iter().copied().filter(|t| mins(*t) > mins(now)).min_by_key(|t| mins(*t)) {
+        return Some((t, setup.temp, false));
+    }
+    enabled
+        .iter()
+        .copied()
+        .min_by_key(|t| mins(*t))
+        .map(|t| (t, setup.temp, true))
+}
+
+/// Local wall-clock time. Windows: GetLocalTime. Elsewhere (screenshots /
+/// tests on Linux): UTC+8, matching the owner's timezone like diag.rs.
+pub fn now_time_of_day() -> TimeOfDay {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            millis: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(st: *mut SystemTime);
+        }
+        let mut st = SystemTime {
+            year: 0, month: 0, day_of_week: 0, day: 0,
+            hour: 0, minute: 0, second: 0, millis: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        if let Some(t) = TimeOfDay::new(st.hour as u8, st.minute as u8) {
+            return t;
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = (secs + 8 * 3600) % 86_400;
+    TimeOfDay {
+        hour: (day / 3600) as u8,
+        minute: ((day % 3600) / 60) as u8,
+    }
 }
 
 fn mask_phone(p: &str) -> String {
@@ -1434,6 +1583,138 @@ mod tests {
         assert_eq!(app.wheel_h, 11.0, "hour column must not follow");
         app.pointer_up(Pos::new(start.x, start.y + 38.0));
         assert_eq!(app.wheel_h, 11.0);
+    }
+
+
+    fn reserve_draft_app() -> App {
+        std::env::set_var(
+            "HEATER_CONFIG_DIR",
+            std::env::temp_dir().join("heater-remote-test-slots"),
+        );
+        let mut app = test_app(); // device reports 普通, target 50
+        app.draft = Some(ReserveSetup {
+            slots: [
+                Slot { time: TimeOfDay { hour: 7, minute: 0 }, on: true },
+                Slot { time: TimeOfDay { hour: 19, minute: 30 }, on: true },
+                Slot { time: TimeOfDay { hour: 22, minute: 15 }, on: true },
+            ],
+            temp: 45,
+        });
+        app
+    }
+
+    #[test]
+    fn confirm_reserve_lights_icon_immediately_and_sends_once() {
+        let mut app = reserve_draft_app();
+        app.confirm_reserve();
+        assert_eq!(app.current_mode(), Some(ModeId::Reserve));
+        let actions = app.rt.demo_actions();
+        assert_eq!(actions.len(), 1, "one command = one beep");
+        assert_eq!(
+            actions[0].command().to_wire(),
+            "8,7,9,0,10,19,11,30,12,22,13,15,1,7,2,256,4,45"
+        );
+    }
+
+    #[test]
+    fn stale_normal_report_does_not_bounce_reserve_icon() {
+        let mut app = reserve_draft_app();
+        app.confirm_reserve();
+        // Intermediate / stale push still says 普通.
+        app.rt.demo_set(demo_state("heating"));
+        app.tick(0.016);
+        assert_eq!(app.current_mode(), Some(ModeId::Reserve));
+        app.tick(1.0);
+        assert_eq!(app.current_mode(), Some(ModeId::Reserve));
+    }
+
+    #[test]
+    fn reserve_preview_clears_when_device_agrees() {
+        let mut app = reserve_draft_app();
+        app.confirm_reserve();
+        let mut s = demo_state("reserve");
+        s.book_mask = 0b111;
+        s.target_temp = 45;
+        app.rt.demo_set(s);
+        app.tick(0.016);
+        assert!(app.mode_preview.is_none(), "confirmed: preview retired");
+        assert_eq!(app.current_mode(), Some(ModeId::Reserve));
+    }
+
+    #[test]
+    fn reserve_preview_rolls_back_on_failure_and_timeout() {
+        let mut app = reserve_draft_app();
+        app.confirm_reserve();
+        app.on_event(Event::Done { ok: false, message: "设备未响应".into() });
+        assert_eq!(app.current_mode(), Some(ModeId::Normal));
+
+        let mut app = reserve_draft_app();
+        app.confirm_reserve();
+        app.tick(4.6); // device never confirms
+        assert_eq!(app.current_mode(), Some(ModeId::Normal));
+    }
+
+    fn setup_at(slots: [(u8, u8, bool); 3], temp: u32) -> ReserveSetup {
+        ReserveSetup {
+            slots: slots.map(|(h, m, on)| Slot {
+                time: TimeOfDay { hour: h, minute: m },
+                on,
+            }),
+            temp,
+        }
+    }
+
+    #[test]
+    fn next_slot_skips_times_already_passed_today() {
+        // 08:00 already passed at 10:30 -> 14:00, unified temp.
+        let s = setup_at([(8, 0, true), (14, 0, true), (19, 59, true)], 65);
+        assert_eq!(
+            next_slot_at(&s, TimeOfDay { hour: 10, minute: 30 }),
+            Some((TimeOfDay { hour: 14, minute: 0 }, 65, false))
+        );
+    }
+
+    #[test]
+    fn next_slot_all_passed_is_tomorrow_earliest() {
+        let s = setup_at([(8, 0, true), (14, 0, true), (19, 59, true)], 65);
+        assert_eq!(
+            next_slot_at(&s, TimeOfDay { hour: 20, minute: 0 }),
+            Some((TimeOfDay { hour: 8, minute: 0 }, 65, true))
+        );
+    }
+
+    #[test]
+    fn next_slot_single_and_disabled_ignored() {
+        let s = setup_at([(8, 0, false), (14, 0, true), (19, 59, false)], 50);
+        assert_eq!(
+            next_slot_at(&s, TimeOfDay { hour: 15, minute: 0 }),
+            Some((TimeOfDay { hour: 14, minute: 0 }, 50, true))
+        );
+        let none = setup_at([(8, 0, false), (14, 0, false), (19, 59, false)], 50);
+        assert_eq!(next_slot_at(&none, TimeOfDay { hour: 9, minute: 0 }), None);
+    }
+
+    #[test]
+    fn temp_slider_drag_updates_draft_only() {
+        let mut app = reserve_draft_app();
+        app.sheet = Some(Sheet::Reserve);
+        app.sheet_t = 1.0;
+        let sheet = app.sheet_rect().unwrap();
+        let track = hit::reserve_temp_track(hit::reserve_temp_row(sheet));
+        let start = Pos::new(track.left(), track.center().y);
+        assert!(app.pointer_down(start));
+        assert_eq!(app.draft.unwrap().temp, 35);
+        app.pointer_moved(Pos::new(track.right(), track.center().y));
+        assert_eq!(app.draft.unwrap().temp, 75);
+        app.pointer_moved(Pos::new(track.center().x, track.center().y));
+        assert_eq!(app.draft.unwrap().temp, 55);
+        app.pointer_up(Pos::new(track.center().x, track.center().y));
+        assert!(app.rt.demo_actions().is_empty(), "draft only until 确认");
+        // Wheel over the slider nudges the draft too.
+        app.cursor = Some(Pos::new(track.center().x, track.center().y));
+        assert!(app.wheel(-16.0));
+        assert_eq!(app.draft.unwrap().temp, 56);
+        assert!(app.rt.demo_actions().is_empty());
     }
 
     #[test]
