@@ -254,6 +254,12 @@ impl Handle {
 
     /// Switch to a mode.
     pub fn act_mode(&self, code: u32, temp: u32) {
+        // 预约 (256) cannot be entered this way: `switch_mode` clears the
+        // slot mask and the device then ignores the mode. Use `act_schedule`.
+        if code == heater_core::protocol::q::MODE_APPOINTMENT {
+            dlog!("act_mode(256) refused — reservation mode needs act_schedule()");
+            return;
+        }
         self.send(Action::SwitchMode { code, temp });
     }
 
@@ -646,6 +652,9 @@ impl Worker {
     }
 
     fn on_frame(&mut self, op: u8, text: &str) {
+        // Every frame is worth a trace while the op map is being confirmed
+        // against the real device (first 160 chars; scrubbed).
+        diag::log(&format!("ws <- op {op} ({} bytes): {}", text.len(), diag::scrub(&text.chars().take(160).collect::<String>())));
         let v: serde_json::Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(e) => {
@@ -735,9 +744,32 @@ fn action_agrees(action: &Action, s: &HeaterState) -> bool {
     }
 }
 
-/// Pull every `{DeviceId, Status[]}` out of a login reply or status push.
+/// Pull our device's `Status[]` out of a login reply or status push.
+///
+/// Two shapes arrive on the wire:
+/// * login reply (op 0): `{"Code":0,"Devices":[{"DeviceId":…,"Status":[…]}]}`
+/// * status push  (op 34): `{"Status":[…],"Id":"<deviceId>","MsgId":…}` —
+///   `Status` at the top level and the device id in `Id`.
 fn extract_states(v: &serde_json::Value, device_id: &str) -> Vec<HeaterState> {
     let mut out = Vec::new();
+    let parse = |st: &serde_json::Value| -> Option<HeaterState> {
+        let nums: Vec<u32> = st
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_u64().map(|n| n as u32).or_else(|| x.as_f64().map(|f| f.round() as u32)))
+            .collect();
+        (!nums.is_empty()).then(|| HeaterState::from_status(&nums))
+    };
+    // Push shape: top-level Status, device id in `Id` (accept if absent).
+    if let Some(st) = v.get("Status").or_else(|| v.get("status")) {
+        let id = v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_str()).unwrap_or("");
+        if id.is_empty() || id == device_id {
+            if let Some(s) = parse(st) {
+                out.push(s);
+            }
+        }
+        return out;
+    }
     let arr = v
         .get("Devices")
         .or_else(|| v.get("devices"))
@@ -753,18 +785,12 @@ fn extract_states(v: &serde_json::Value, device_id: &str) -> Vec<HeaterState> {
         if id != device_id {
             continue;
         }
-        if let Some(st) = d
+        if let Some(s) = d
             .get("Status")
             .or_else(|| d.get("status"))
-            .and_then(|x| x.as_array())
+            .and_then(parse)
         {
-            let nums: Vec<u32> = st
-                .iter()
-                .filter_map(|x| x.as_u64().map(|n| n as u32))
-                .collect();
-            if !nums.is_empty() {
-                out.push(HeaterState::from_status(&nums));
-            }
+            out.push(s);
         }
     }
     out
@@ -882,5 +908,52 @@ pub fn friendly(e: heater_core::Error) -> String {
         heater_core::Error::Captcha { .. } => "需要图形验证码，暂不支持".into(),
         heater_core::Error::Protocol(m) => format!("协议异常：{m}"),
         heater_core::Error::Storage(m) => format!("凭据存储异常：{m}"),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real op-34 push captured from the heater on 2026-12-24 after a
+    /// SetTemp: `Status` is at the top level, the device id is in `Id`, and
+    /// the array ends in two floats.
+    #[test]
+    fn parses_status_push_from_the_real_device() {
+        let v = serde_json::json!({
+            "Status": [0, 1, 0, 17, 11, 0, 73, 74, 0, 0, 0, 0, 8, 54, 1, 26, 8, 56, 75, 0, 0, 4, 9, 44, 0, 100, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0.000, 0.000],
+            "Id": "dev-1",
+            "MsgId": "m1"
+        });
+        let s = extract_states(&v, "dev-1");
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].target_temp, 73);
+        assert_eq!(s[0].current_temp, 74);
+        assert_eq!(s[0].status.len(), 40);
+    }
+
+    /// A push for another device is ignored.
+    #[test]
+    fn ignores_push_for_other_device() {
+        let v = serde_json::json!({ "Status": [0, 1], "Id": "dev-2" });
+        assert!(extract_states(&v, "dev-1").is_empty());
+    }
+
+    /// Login reply shape: `Devices[]` with `DeviceId` + `Status`.
+    #[test]
+    fn parses_login_reply() {
+        let v = serde_json::json!({ "Code": 0, "Devices": [
+            { "DeviceId": "dev-1", "Alias": "x", "Status": [0, 1, 0, 17, 11, 0, 75, 74] },
+            { "DeviceId": "dev-2", "Status": [0, 0] }
+        ]});
+        let s = extract_states(&v, "dev-1");
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].target_temp, 75);
+    }
+
+    /// op 35 only says "something changed" and carries no Status.
+    #[test]
+    fn part_update_without_status_yields_nothing() {
+        let v = serde_json::json!({ "Id": "dev-1" });
+        assert!(extract_states(&v, "dev-1").is_empty());
     }
 }

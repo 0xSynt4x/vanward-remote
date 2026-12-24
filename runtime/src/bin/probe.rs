@@ -126,19 +126,74 @@ fn e2e(act: &str) {
         println!("e2e: read-only, done");
         return;
     }
+    // `sched`: restore the reservation (slot 1 on at 08:54, 75℃) via the
+// three-step path the UI uses, then wait and read the final state.
+    if act == "sched" {
+        use heater_core::TimeOfDay;
+        let slots: [(TimeOfDay, u32, bool); 3] = [
+            (TimeOfDay { hour: 8, minute: 54 }, 75, true),
+            (TimeOfDay { hour: 1, minute: 26 }, 75, false),
+            (TimeOfDay { hour: 8, minute: 56 }, 75, false),
+        ];
+        eprintln!("e2e: sending act_schedule (3 commands)…");
+        h.act_schedule(&slots);
+        let t1 = Instant::now();
+        while t1.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+            for ev in h.poll() {
+                eprintln!("e2e: event {ev:?}");
+            }
+        }
+        let s = h.snapshot().state.unwrap();
+        eprintln!(
+            "e2e: sched final: power={} mode={} target={} mask={} slots={:?}",
+            s.power, s.mode_code, s.target_temp, s.book_mask, s.schedule.slots
+        );
+        std::process::exit(0);
+    }
+    // `off` / `on`: power toggle, confirmed by the device.
+    if act == "off" || act == "on" {
+        let on = act == "on";
+        eprintln!("e2e: sending Power {{ on: {on} }}…");
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(9));
+            eprintln!("e2e: WATCHDOG — aborting");
+            std::process::exit(3);
+        });
+        h.act_power(on);
+        wait_confirm(&h, act);
+        std::process::exit(0);
+    }
+    // `mode=<code>,<temp>`: switch mode and wait for the device to confirm.
+    if let Some(spec) = act.strip_prefix("mode=") {
+        let (code, temp) = spec.split_once(',').map(|(c, t)| (c.parse::<u32>().ok(), t.parse::<u32>().ok())).unwrap_or((None, None));
+        let (Some(code), Some(temp)) = (code, temp) else {
+            eprintln!("e2e: bad mode spec {spec:?} (use mode=<code>,<temp>)");
+            std::process::exit(2);
+        };
+        eprintln!("e2e: sending SwitchMode {code} @ {temp}…");
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(9));
+            eprintln!("e2e: WATCHDOG — aborting");
+            std::process::exit(3);
+        });
+        h.act_mode(code, temp);
+        wait_confirm(&h, &format!("mode {code}"));
+        std::process::exit(0);
+    }
     let Some(temp) = act.strip_prefix("temp=").and_then(|v| v.parse::<u32>().ok()) else {
-        println!("e2e: unknown action {act:?} (use `read` or `temp=N`)");
+        println!("e2e: unknown action {act:?} (use `read`, `temp=N` or `mode=<code>,<temp>`)");
         return;
     };
     eprintln!("e2e: sending SetTemp {temp}…");
-    // Watchdog: if the wait loop never gets to run, say so and get out.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(9));
-        eprintln!("e2e: WATCHDOG — main thread stuck for 9 s, aborting");
-        std::process::exit(3);
-    });
     h.act_temp(temp);
-    eprintln!("e2e: act_temp returned");
+    wait_confirm(&h, &format!("temp {temp}"));
+    std::process::exit(0);
+}
+
+/// Wait up to 6 s for the device to confirm the last action, print the
+/// outcome, and print what the device reports afterwards.
+fn wait_confirm(h: &heater_runtime::Handle, what: &str) {
     let t1 = Instant::now();
     let mut outcome = "no confirmation within 6 s".to_string();
     let mut last_tick = Instant::now();
@@ -160,7 +215,8 @@ fn e2e(act: &str) {
         }
     }
     let s = h.snapshot().state.unwrap();
-    eprintln!("e2e: {outcome}; device now reports target={} current={} mode={}", s.target_temp, s.current_temp, s.mode_code);
-    // The worker thread keeps running; the probe is done, so exit hard.
-    std::process::exit(0);
+    eprintln!(
+        "e2e: {what}: {outcome}; device now reports power={} mode={} target={} current={} mask={}",
+        s.power, s.mode_code, s.target_temp, s.current_temp, s.book_mask
+    );
 }
