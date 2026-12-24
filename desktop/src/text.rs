@@ -30,7 +30,7 @@ pub enum Family {
 /// vs YaHei's 0.93–0.97, measured with `assets/font_metrics.py`), which is
 /// what made every label look small next to the design. Scale CJK up so the
 /// *ink* matches instead of the nominal size.
-const CJK_SIZE_FACTOR: f32 = 1.05;
+const CJK_SIZE_FACTOR: f32 = 1.15;
 
 impl Family {
     fn pick(c: char, primary: Family) -> Family {
