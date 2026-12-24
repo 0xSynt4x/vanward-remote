@@ -3,3 +3,5 @@
 *.pdb
 config/
 *.log
+# 万和官方 JS/H5，版权代码只留本地开发，不入库
+reference/
