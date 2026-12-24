@@ -279,52 +279,34 @@ impl Handle {
     /// Apply a whole reservation setup: which slots are on, their times and
     /// temperatures. The local copy is the source of truth (the device
     /// registers are recycled as a clock outside appointment mode), so this
-    /// always re-sends every slot time, in an order the firmware accepts:
+    /// always re-sends every slot time.
     ///
-    /// 1. appointment mode with every slot off (times are only writable
-    ///    while a slot is off),
-    /// 2. all three slot times,
-    /// 3. appointment mode with the wanted mask — or back to 普通 when
-    ///    nothing is enabled.
+    /// Exactly **one** command goes out. The old three-step sequence
+    /// (mask 0 -> times -> mask) made the heater beep three times and its
+    /// intermediate reports bounced the UI mode icon back to 普通. The
+    /// sparse-pair format carries everything in one command, ordered
+    /// times-first so the slots are still enabled only after their times
+    /// land. All slots off is likewise one command back to 普通.
     ///
-    /// The device has one temperature for the whole appointment mode: the
-    /// first enabled slot's.
-    pub fn act_schedule(&self, slots: &[(TimeOfDay, u32, bool); 3]) {
+    /// `temp` is the unified appointment temperature (the device has a
+    /// single register for the whole appointment mode).
+    pub fn act_schedule(&self, slots: &[(TimeOfDay, bool); 3], temp: u32) {
         let mut mask = 0u32;
-        let mut temp: Option<u32> = None;
-        for (k, (_, t, on)) in slots.iter().enumerate() {
+        for (k, (_, on)) in slots.iter().enumerate() {
             if *on {
                 mask |= 1 << k;
-                if temp.is_none() {
-                    temp = Some(*t);
-                }
             }
         }
         if mask == 0 {
             self.send(Action::SwitchMode { code: 1, temp: 42 });
             return;
         }
-        let temp = temp.unwrap_or(42);
         let times: Vec<(u8, TimeOfDay)> = slots
             .iter()
             .enumerate()
-            .map(|(k, (t, _, _))| (k as u8, *t))
+            .map(|(k, (t, _))| (k as u8, *t))
             .collect();
-        self.send(Action::Appointment {
-            mask: 0,
-            temp,
-            times: Vec::new(),
-        });
-        self.send(Action::Appointment {
-            mask: 0,
-            temp,
-            times,
-        });
-        self.send(Action::Appointment {
-            mask,
-            temp,
-            times: Vec::new(),
-        });
+        self.send(Action::Appointment { mask, temp, times });
     }
 
     fn send(&self, action: Action) {
@@ -718,19 +700,28 @@ impl Worker {
     fn on_state(&mut self, state: HeaterState) {
         // Confirm the in-flight action if the report agrees with it.
         let inflight = self.shared.lock().unwrap().inflight;
+        let mut shown = state.clone();
         if let Some(id) = inflight {
             if let Some((aid, action, _)) = self.optimistic.as_ref() {
-                if *aid == id && action_agrees(action, &state) {
-                    self.shared.lock().unwrap().inflight = None;
-                    self.optimistic = None;
-                    let _ = self.events.send(Event::Done {
-                        ok: true,
-                        message: String::new(),
-                    });
+                if *aid == id {
+                    if action_agrees(action, &state) {
+                        self.shared.lock().unwrap().inflight = None;
+                        self.optimistic = None;
+                        let _ = self.events.send(Event::Done {
+                            ok: true,
+                            message: String::new(),
+                        });
+                    } else {
+                        // Stale / intermediate report while our command is
+                        // in flight: keep the optimistic fields painted
+                        // over the fresh report instead of letting it yank
+                        // the UI back (e.g. 预约 icon bouncing to 普通).
+                        shown = apply_optimistic(&state, action);
+                    }
                 }
             }
         }
-        self.publish_state(&state);
+        self.publish_state(&shown);
     }
 
     fn expire_action(&mut self) {
@@ -756,9 +747,9 @@ impl Worker {
 
 /// Collapse queued commands that a later command makes pointless:
 /// only the newest `SetTemp` in the batch is sent, and consecutive
-/// power/mode commands keep only the last. Appointment sequences (the
-/// three-step reservation setup) and everything else pass through
-/// untouched, in order.
+/// power/mode/appointment commands keep only the last (a reservation
+/// setup is a single command now, so a re-confirm supersedes the
+/// queued one). Everything else passes through untouched, in order.
 fn coalesce_msgs(msgs: Vec<Msg>) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::new();
     for msg in msgs {
@@ -798,7 +789,10 @@ fn coalesce_msgs(msgs: Vec<Msg>) -> Vec<Msg> {
                 Action::Appointment { .. }
                     if matches!(
                         out.last(),
-                        Some(Msg::Action { action: prev, .. }) if prev == action
+                        Some(Msg::Action {
+                            action: Action::Appointment { .. },
+                            ..
+                        })
                     ) =>
                 {
                     out.pop();
@@ -1073,23 +1067,71 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_preserves_appointment_sequence() {
-        let seq = vec![
-            Action::Appointment { mask: 0, temp: 45, times: Vec::new() },
-            Action::Appointment {
-                mask: 0,
-                temp: 45,
-                times: vec![(0, TimeOfDay { hour: 7, minute: 0 })],
-            },
-            Action::Appointment { mask: 1, temp: 45, times: Vec::new() },
+    fn coalesce_keeps_only_latest_appointment() {
+        let stale = Action::Appointment {
+            mask: 1,
+            temp: 45,
+            times: vec![(0, TimeOfDay { hour: 7, minute: 0 })],
+        };
+        let latest = Action::Appointment {
+            mask: 0b111,
+            temp: 45,
+            times: vec![
+                (0, TimeOfDay { hour: 7, minute: 0 }),
+                (1, TimeOfDay { hour: 19, minute: 30 }),
+                (2, TimeOfDay { hour: 22, minute: 15 }),
+            ],
+        };
+        let out = coalesce_msgs(vec![act(1, stale), act(2, latest.clone())]);
+        assert_eq!(actions_of(out), vec![latest]);
+    }
+
+    #[test]
+    fn act_schedule_sends_exactly_one_command_with_all_times() {
+        let h = Handle::demo(HeaterState::from_status(&[0; 40]), None);
+        let slots = [
+            (TimeOfDay { hour: 7, minute: 0 }, true),
+            (TimeOfDay { hour: 19, minute: 30 }, true),
+            (TimeOfDay { hour: 22, minute: 15 }, true),
         ];
-        let msgs: Vec<Msg> = seq
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, a)| act(i as u64 + 1, a))
-            .collect();
-        assert_eq!(actions_of(coalesce_msgs(msgs)), seq);
+        h.act_schedule(&slots, 45);
+        let actions = h.demo_actions();
+        assert_eq!(actions.len(), 1, "one HTTP command = one beep");
+        assert_eq!(
+            actions[0].command().to_wire(),
+            "8,7,9,0,10,19,11,30,12,22,13,15,1,7,2,256,4,45"
+        );
+    }
+
+    #[test]
+    fn act_schedule_all_off_is_one_command_back_to_normal() {
+        let h = Handle::demo(HeaterState::from_status(&[0; 40]), None);
+        let slots = [
+            (TimeOfDay { hour: 7, minute: 0 }, false),
+            (TimeOfDay { hour: 19, minute: 30 }, false),
+            (TimeOfDay { hour: 22, minute: 15 }, false),
+        ];
+        h.act_schedule(&slots, 45);
+        let actions = h.demo_actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].command().to_wire(), "0,1,1,0,2,1,4,42");
+    }
+
+    #[test]
+    fn stale_report_does_not_clobber_optimistic_appointment() {
+        // Device still reports 普通 while our appointment command is in
+        // flight; the painted state must stay 预约.
+        let reported = HeaterState::from_status(&[0; 40]);
+        let action = Action::Appointment {
+            mask: 0b101,
+            temp: 45,
+            times: vec![(0, TimeOfDay { hour: 7, minute: 0 })],
+        };
+        assert!(!action_agrees(&action, &reported));
+        let shown = apply_optimistic(&reported, &action);
+        assert!(shown.appointment_active);
+        assert_eq!(shown.book_mask, 0b101);
+        assert_eq!(shown.target_temp, 45);
     }
 
     /// op 35 only says "something changed" and carries no Status.
