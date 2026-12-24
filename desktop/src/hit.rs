@@ -16,9 +16,8 @@ pub enum Hit {
     SheetOutside,
     ReserveConfirm,
     SlotTime(usize),
-    SlotDec(usize),
-    SlotInc(usize),
     SlotSwitch(usize),
+    ReserveTempSlider,
     TimeCancel,
     TimeOk,
     WheelHour,
@@ -55,24 +54,47 @@ pub fn power_rect() -> Rect {
     Rect::from_center(Pos::new(theme::PANEL_W / 2.0, theme::POWER_CY), theme::POWER_R * 2.0, theme::POWER_R * 2.0)
 }
 
-/// Where the reservation sheet's three rows are (sheet-relative → absolute).
+/// Unified reservation temperature card (below the 确认 row): label +
+/// value on top, gradient slider underneath.
+pub fn reserve_temp_row(sheet: Rect) -> Rect {
+    Rect::new(sheet.x + 18.0, sheet.y + 48.0, sheet.w - 36.0, 72.0)
+}
+
+/// Slider track inside the temperature card.
+pub fn reserve_temp_track(row: Rect) -> Rect {
+    Rect::new(row.x + 18.0, row.y + 47.0, row.w - 36.0, 5.0)
+}
+
+/// Fat hit area around the track so the thumb is easy to grab.
+pub fn reserve_temp_slider_hit(row: Rect) -> Rect {
+    let t = reserve_temp_track(row);
+    Rect::new(t.x - 6.0, t.center().y - 15.0, t.w + 12.0, 30.0)
+}
+
+/// Temperature (35..=75) for a pointer x on the track.
+pub fn temp_from_slider_x(track: Rect, x: f32) -> u32 {
+    let f = ((x - track.x) / track.w).clamp(0.0, 1.0);
+    (35.0 + f * 40.0).round().clamp(35.0, 75.0) as u32
+}
+
+/// Thumb centre x for a temperature.
+pub fn slider_x_from_temp(track: Rect, temp: u32) -> f32 {
+    track.x + (temp.clamp(35, 75) - 35) as f32 / 40.0 * track.w
+}
+
+/// Where the reservation sheet's three slot rows are.
 pub fn slot_rows(sheet: Rect) -> [Rect; 3] {
-    // 18 padding + 22 confirm row + 14 gap, then 44-high rows with 8 gap.
-    let y0 = sheet.y + 18.0 + 22.0 + 14.0;
+    // confirm row, unified-temp row, then 44-high rows with 8 gap.
+    let y0 = sheet.y + 128.0;
     std::array::from_fn(|k| Rect::new(sheet.x + 18.0, y0 + k as f32 * 52.0, sheet.w - 36.0, 44.0))
 }
 
-/// Time button, − , + , switch — in that order.
-pub fn slot_parts(row: Rect) -> [Rect; 4] {
+/// Time button, switch — in that order.
+pub fn slot_parts(row: Rect) -> [Rect; 2] {
     let cy = row.center().y;
-    let time = Rect::new(row.x + 14.0, cy - 14.0, 72.0, 28.0);
-    let tx = time.right() + 12.0;
-    let dec = Rect::from_center(Pos::new(tx + 11.0, cy), 22.0, 22.0);
-    // value width ~38 at 13px
-    let val_w = 38.0;
-    let inc = Rect::from_center(Pos::new(tx + 22.0 + 7.0 + val_w + 7.0 + 11.0, cy), 22.0, 22.0);
+    let time = Rect::new(row.x + 14.0, cy - 14.0, 92.0, 28.0);
     let sw = Rect::from_center(Pos::new(row.right() - 14.0 - 21.0, cy), 42.0, 24.0);
-    [time, dec, inc, sw]
+    [time, sw]
 }
 
 pub fn wheel_rects(sheet: Rect) -> (Rect, Rect) {
@@ -116,14 +138,15 @@ pub fn test(app: &App, p: Pos) -> Option<Hit> {
                     if confirm.contains(p) {
                         return Some(Hit::ReserveConfirm);
                     }
+                    if reserve_temp_slider_hit(reserve_temp_row(sheet)).contains(p) {
+                        return Some(Hit::ReserveTempSlider);
+                    }
                     for (k, row) in slot_rows(sheet).iter().enumerate() {
                         if row.contains(p) {
-                            for (r, h) in slot_parts(*row).into_iter().zip([
-                                Hit::SlotTime(k),
-                                Hit::SlotDec(k),
-                                Hit::SlotInc(k),
-                                Hit::SlotSwitch(k),
-                            ]) {
+                            for (r, h) in slot_parts(*row)
+                                .into_iter()
+                                .zip([Hit::SlotTime(k), Hit::SlotSwitch(k)])
+                            {
                                 if r.contains(p) {
                                     return Some(h);
                                 }
@@ -190,4 +213,28 @@ pub fn test(app: &App, p: Pos) -> Option<Hit> {
 
 pub fn login_button(pwd: Rect) -> Rect {
     Rect::new(pwd.x, pwd.bottom() + 12.0 + 18.0 + 8.0, pwd.w, 46.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_sheet_geometry_fits() {
+        let sheet = Rect::new(10.0, 500.0 - 10.0 - 292.0, 320.0, 292.0);
+        let temp = reserve_temp_row(sheet);
+        let rows = slot_rows(sheet);
+        assert!(temp.bottom() <= rows[0].y, "temp card above slots");
+        assert!(rows[2].bottom() <= sheet.bottom() - 10.0, "slots inside sheet");
+        let track = reserve_temp_track(temp);
+        assert!(track.left() > temp.left() && track.right() < temp.right());
+        assert_eq!(temp_from_slider_x(track, track.left() - 50.0), 35);
+        assert_eq!(temp_from_slider_x(track, track.right() + 50.0), 75);
+        assert_eq!(temp_from_slider_x(track, track.center().x), 55);
+        assert!((slider_x_from_temp(track, 55) - track.center().x).abs() < 0.01);
+        for row in rows {
+            let [time, sw] = slot_parts(row);
+            assert!(time.right() < sw.left(), "time and switch do not overlap");
+        }
+    }
 }

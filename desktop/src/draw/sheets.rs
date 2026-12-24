@@ -1,6 +1,7 @@
 //! Bottom sheets (reservation, time picker, settings) and the login page.
 //! Sheets rise from the bottom over a dimmed panel; the reservation sheet
-//! has no title and no footer — just 确认 top-right and the three slots.
+//! has no title and no footer — 确认 top-right, one unified
+//! temperature row, and the three time slots.
 
 use super::{circle, fill_circle, fill_rect, round_rect, round_rect_vgrad, stroke_path, text_at};
 use crate::app::{App, Sheet};
@@ -73,8 +74,93 @@ fn reserve(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
         ppp,
     );
     let Some(draft) = app.draft else { return };
+
+    // Unified reservation temperature: one register on the device, so
+    // one control — a gradient slider in the ring's temperature colour
+    // scale. Label + value on top, track underneath, white thumb.
+    let trow = hit::reserve_temp_row(sheet);
+    round_rect_vgrad(
+        px,
+        trow,
+        theme::RADIUS_CARD,
+        theme::ca(0x6FC3DF, 20),
+        theme::ca(0x6FC3DF, 9),
+        Some((theme::ca(0x6FC3DF, 51), 1.0)),
+        ppp,
+    );
+    let label_y = trow.y + 20.0;
+    icons::draw(
+        px,
+        icons::STATE_HEATING,
+        Rect::from_center(Pos::new(trow.x + 24.0, label_y), 17.0, 17.0),
+        theme::temp_color(draft.temp as f32),
+        1.7,
+        ppp,
+    );
+    text_at(
+        px,
+        "预约温度",
+        14.5,
+        Family::Cjk,
+        Pos::new(trow.x + 40.0, label_y),
+        Anchor::Left,
+        theme::c(0xD7E4F0),
+        ppp,
+    );
+    text_at(
+        px,
+        &format!("{}℃", draft.temp),
+        21.0,
+        Family::Num,
+        Pos::new(trow.right() - 18.0, label_y),
+        Anchor::Right,
+        theme::temp_color(draft.temp as f32),
+        ppp,
+    );
+    // Track: full colour-scale gradient, dimmed past the thumb, soft
+    // glow under the filled part.
+    let track = hit::reserve_temp_track(trow);
+    let thumb_x = hit::slider_x_from_temp(track, draft.temp);
+    let tcy = track.center().y;
+    let segs = 72;
+    for i in 0..segs {
+        let f0 = i as f32 / segs as f32;
+        let x0 = track.x + f0 * track.w;
+        let w = track.w / segs as f32 + 0.6;
+        let t = 35.0 + f0 * 40.0;
+        let filled = x0 <= thumb_x;
+        if filled {
+            // Glow pass.
+            fill_rect(
+                px,
+                Rect::new(x0, tcy - 5.0, w, 10.0),
+                theme::alpha(theme::temp_color(t), 0.10),
+                ppp,
+            );
+        }
+        fill_rect(
+            px,
+            Rect::new(x0, track.y, w, track.h),
+            theme::alpha(theme::temp_color(t), if filled { 0.95 } else { 0.28 }),
+            ppp,
+        );
+    }
+    // End caps round the track off.
+    fill_circle(px, Pos::new(track.x, tcy), 2.5, theme::alpha(theme::temp_color(35.0), 0.95), ppp);
+    fill_circle(px, Pos::new(track.right(), tcy), 2.5, theme::alpha(theme::temp_color(75.0), 0.28), ppp);
+    // Thumb: shadow, white disc, coloured ring.
+    fill_circle(px, Pos::new(thumb_x, tcy + 2.0), 10.0, Color::from_rgba8(0, 0, 0, 90), ppp);
+    fill_circle(px, Pos::new(thumb_x, tcy), 9.5, Color::WHITE, ppp);
+    stroke_path(
+        px,
+        &circle(thumb_x * ppp, tcy * ppp, 9.5 * ppp),
+        theme::temp_color(draft.temp as f32),
+        2.0 * ppp,
+    );
+    fill_circle(px, Pos::new(thumb_x, tcy), 3.0, theme::temp_color(draft.temp as f32), ppp);
+
     for (k, row) in hit::slot_rows(sheet).into_iter().enumerate() {
-        let slot = draft[k];
+        let slot = draft.slots[k];
         let on_t = app.sw_anim[k].clamp(0.0, 1.0);
         if on_t > 0.01 {
             round_rect_vgrad(
@@ -97,7 +183,7 @@ fn reserve(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
                 ppp,
             );
         }
-        let [time_r, dec_r, inc_r, sw_r] = hit::slot_parts(row);
+        let [time_r, sw_r] = hit::slot_parts(row);
         let cy = row.center().y;
         // Time (locked while the slot is on).
         if app.hover == Some(Hit::SlotTime(k)) && !slot.on {
@@ -106,50 +192,15 @@ fn reserve(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
         text_at(
             px,
             &slot.time.to_string(),
-            21.0,
+            23.0,
             Family::NumLight,
             Pos::new(time_r.x + 4.0, cy),
             Anchor::Left,
-            theme::c(0xEEF4FA),
-            ppp,
-        );
-        // Temperature − value + (dimmed + locked while on).
-        let ctl_a = 1.0 - 0.7 * on_t;
-        for (r, icon, h) in [
-            (dec_r, icons::MINUS, Hit::SlotDec(k)),
-            (inc_r, icons::PLUS, Hit::SlotInc(k)),
-        ] {
-            let hov = app.hover == Some(h) && !slot.on;
-            let bg = if hov {
-                theme::white(26)
+            if slot.on {
+                theme::c(0xEEF4FA)
             } else {
-                theme::white(10)
-            };
-            fill_circle(px, r.center(), 11.0, theme::alpha(bg, ctl_a), ppp);
-            stroke_path(
-                px,
-                &circle(r.center().x * ppp, cy * ppp, 10.5 * ppp),
-                theme::alpha(theme::white(26), ctl_a),
-                ppp,
-            );
-            icons::draw(
-                px,
-                icon,
-                Rect::from_center(r.center(), 13.0, 13.0),
-                theme::alpha(theme::c(0xC9D8E8), ctl_a),
-                1.7,
-                ppp,
-            );
-        }
-        let val_cx = (dec_r.right() + inc_r.left()) / 2.0;
-        text_at(
-            px,
-            &format!("{}℃", slot.temp),
-            13.0,
-            Family::Num,
-            Pos::new(val_cx, cy),
-            Anchor::Center,
-            theme::alpha(theme::c(0x9DB2C7), ctl_a),
+                theme::c(0x8FA4BA)
+            },
             ppp,
         );
         // Switch: 42×24 track, 18px knob.
