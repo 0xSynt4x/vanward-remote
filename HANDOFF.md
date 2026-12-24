@@ -64,13 +64,12 @@ Cargo workspace，三个 crate。`target/` 已忽略，不入库。
 
 ```powershell
 # 在仓库根目录
-cargo test -p heater-core -p heater-runtime      # 协议层 + 连接层测试：16 个
-cargo test -p heater-desktop                     # 界面层单元测试（色标、图标路径）
+cargo test --release                             # 全部测试（协议 + 连接 + 界面）
 
-cargo run -p heater-desktop                      # 调试运行（有控制台）
-cargo run --release -p heater-desktop            # 正式运行
+cargo run                      # 调试运行（有控制台）
+cargo run --release            # 正式运行
 
-cargo build --release -p heater-desktop --features screenshot   # 带截图功能编译
+cargo build --release --features screenshot   # 带截图功能编译
 ```
 
 ### 环境变量
@@ -84,7 +83,7 @@ cargo build --release -p heater-desktop --features screenshot   # 带截图功�
 ```powershell
 # 例：看加热态
 $env:HEATER_DEMO='heating'; $env:HEATER_SHOT="$env:TEMP\shot.png"
-cargo run --release -p heater-desktop --features screenshot
+cargo run --release --features screenshot
 ```
 
 **注意**：`main.rs` 里截图帧数现在是 `shot_frames == 12`（第 123 行），这是调性能时改的，12 帧时动画还没到位。要看稳定态改回 90–150。
@@ -198,7 +197,7 @@ debug 版每帧约 600 ms，没法用，只能 release 跑。
 
 ## 2026-12-24 Muse 接手后状态
 
-- 界面绘制已补齐：顶栏、信息卡、7 模式、电源、预约弹窗、时间选择器、设置、登录、toast。离屏截图：`HEATER_DEMO=<heating|keep|standby|off|reserve|reserve-sheet|time|settings|login|offline|toast> HEATER_SHOT=<png> cargo run --release -p heater-desktop --features screenshot`（不建窗口，Linux 可跑；`HEATER_BENCH=600` 测单帧耗时）。
+- 界面绘制已补齐：顶栏、信息卡、7 模式、电源、预约弹窗、时间选择器、设置、登录、toast。离屏截图：`HEATER_DEMO=<heating|keep|standby|off|reserve|reserve-sheet|time|settings|login|offline|toast> HEATER_SHOT=<png> cargo run --release --features screenshot`（不建窗口，Linux 可跑；`HEATER_BENCH=600` 测单帧耗时）。
 - 预约槽存本机（`desktop/src/persist.rs`，Windows `%APPDATA%\heater-remote\slots.txt`）：弹窗显示本机值，确认时三步下发（全关→写全部时间→开掩码），切模式不再乱。仅当预约模式运行中（寄存器可读）才采纳设备上报值。
 - 性能（Linux release，600 帧均值）：加热 3.8ms/帧、预约弹窗 5.0ms、登录 1.2ms；静止零重画。手段：背景 sRGB 合成+缓存表、圆环单 path 渐变描边、形状/图标/字形覆盖掩码缓存。
 - 字体子集补了「峰有没绑」等缺字（`assets/subset.py` 支持 `NOTO_SANS_SC` 环境变量指定源字体）。
@@ -240,7 +239,7 @@ debug 版每帧约 600 ms，没法用，只能 release 跑。
 
 ### 新增工具
 
-- `runtime/src/bin/probe.rs` —— 逐层探测（DNS / HTTPS / WSS 握手 / 凭据库 / session），`--act read` 真机只读，`--act temp=N` 下发。`cargo run --release -p heater-runtime --bin probe -- --act read`
+- `runtime/src/bin/probe.rs` —— 逐层探测（DNS / HTTPS / WSS 握手 / 凭据库 / session），`--act read` 真机只读，`--act temp=N` 下发。`cargo run --release --bin probe -- --act read`
 - `HEATER_LIVE_SHOT=<png>` + `HEATER_SHOT_AFTER=<秒>` —— 真窗口连真机跑 N 秒后存图退出（`HEATER_SHOT` 是离屏 demo，两者不能同时用）
 - `%APPDATA%\heater-remote\log.txt` —— 接手方写好的 `diag.rs` 之前没接上（没有 `mod diag`），现在接了，连接里程碑、下发结果、失败原因都写，自动抹凭据
 
@@ -266,3 +265,16 @@ debug 版每帧约 600 ms，没法用，只能 release 跑。
 `act_mode(256)` 现在会拒绝并记日志——预约只能走 `act_schedule`，`switch_mode` 会清掩码导致设备不认。
 
 **字体最终方案**：不换字体，CJK 字号乘 1.15（寒哥：「不需要接近雅黑，大就行」）。Tauri 那版没有内嵌字体，用的是系统雅黑（商业字体，不能打包）。
+---
+
+## 2026-12-24 小满：三个 crate 合并为单 crate
+
+安卓版不做了，`core` / `runtime` 独立成库的理由不成立，合并成一个 `heater-remote`。**结构以 `AGENTS.md`「目录」为准**；上面正文里的 `core/` `runtime/` `desktop/` 是历史记录，不再对应磁盘。
+
+- **布局**：`src/lib.rs` 只挂 `core` 和 `runtime`（库，给两个 bin 共用）；`src/main.rs` + `app.rs` + `draw/` 等是界面 bin；`src/bin/probe.rs` 是诊断 bin。唯一一份 `Cargo.toml`。
+- **引用规则**：库内 `crate::core::…`；bin 侧 `heater_remote::core::…` / `heater_remote::runtime::…`。`git mv` 保留了历史。
+- **删了**：`store.rs` 的 Android 文件回退分支；`icons.rs` 的 `MINUS`/`PLUS`（预约弹窗改滑杆后没用）。
+- **测试**：57 个一个没丢（lib 28 = 原 core 14 + runtime 14；desktop bin 29）。`cargo check --all-targets` 零警告。
+- **`assets/check_cjk.py` 修了两个问题**：合并后它扫的 `desktop/src/` 不存在，**静默报「通过」**（漏字检查失效）；改成扫 `src/` 后又把协议层测试里的「浴室」「普通日志」当漏字。现在只扫界面层、跳过 `#[cfg(test)]`、扫不到文件时拒绝通过。`assets/check_cjk_selftest.py` 是它的六项自测，改检查器后跑一遍。
+- **命令变化**：不再有 `-p`。`cargo test --release`、`cargo run --release`、`cargo run --release --bin probe -- --act read`。
+- **真机验过**：probe 六层 PASS + 读状态；离屏截图；真机 GUI 连上显示实况。

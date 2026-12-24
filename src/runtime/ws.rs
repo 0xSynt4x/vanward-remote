@@ -7,7 +7,7 @@
 //! Kept dependency-free and blocking so the worker thread can own the socket
 //! without an async runtime.
 
-use heater_core::protocol::{FRAME_HEADER_LEN, encode_frame};
+use crate::core::protocol::{FRAME_HEADER_LEN, encode_frame};
 use std::io::{Error, ErrorKind};
 
 /// Read one vendor frame from a tungstenite socket.

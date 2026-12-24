@@ -6,8 +6,8 @@
 use crate::geo::{Pos, Rect};
 use crate::hit::{self, Hit};
 use crate::theme::{self, ModeId};
-use heater_core::{HeaterState, TimeOfDay};
-use heater_runtime::{Conn, Event, Handle};
+use heater_remote::core::{HeaterState, TimeOfDay};
+use heater_remote::runtime::{Conn, Event, Handle};
 use tiny_skia::Color;
 
 pub const PANEL_W: f32 = theme::PANEL_W;
@@ -88,7 +88,7 @@ pub fn runtime_for_env() -> (Handle, Option<&'static str>) {
         None => (Handle::spawn(), None),
         Some(d) => {
             let s = demo_state(d);
-            let info = heater_runtime::DeviceInfo {
+            let info = heater_remote::runtime::DeviceInfo {
                 name: "E60-A7Pro-33".into(),
                 model: "E60-A7Pro-33".into(),
                 online: true,
@@ -100,8 +100,8 @@ pub fn runtime_for_env() -> (Handle, Option<&'static str>) {
 }
 
 fn demo_state(d: &str) -> HeaterState {
-    use heater_core::protocol::reg;
-    let mut s = vec![0u32; heater_core::protocol::STATUS_LEN];
+    use heater_remote::core::protocol::reg;
+    let mut s = vec![0u32; heater_remote::core::protocol::STATUS_LEN];
     s[reg::POWER] = 1;
     s[reg::TARGET_TEMP] = 50;
     s[reg::CURRENT_TEMP] = 46;
@@ -120,7 +120,7 @@ fn demo_state(d: &str) -> HeaterState {
             s[reg::STATE] = 0;
         }
         "reserve" | "time" | "reserve-sheet" => {
-            s[reg::MODE] = heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE;
+            s[reg::MODE] = heater_remote::core::protocol::P_MODE_APPOINTMENT_ACTIVE;
             s[reg::BOOK_FLAG] = 1 | 16;
             s[reg::TARGET_TEMP] = 45;
             s[12] = 7;
@@ -373,7 +373,7 @@ impl App {
             return Some(p.mode);
         }
         let s = self.state()?;
-        if s.appointment_active || s.mode_code == heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE {
+        if s.appointment_active || s.mode_code == heater_remote::core::protocol::P_MODE_APPOINTMENT_ACTIVE {
             return Some(ModeId::Reserve);
         }
         ModeId::from_code(s.mode_code)
@@ -400,7 +400,7 @@ impl App {
             Some(s) if !s.power => Heat::Off,
             Some(s) => match s
                 .status
-                .get(heater_core::protocol::reg::STATE)
+                .get(heater_remote::core::protocol::reg::STATE)
                 .copied()
                 .unwrap_or(0)
             {
@@ -1449,7 +1449,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heater_core::Action;
+    use heater_remote::core::Action;
 
     fn test_app() -> App {
         let mut app = App::new(Handle::demo(demo_state("heating"), None));

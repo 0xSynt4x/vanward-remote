@@ -747,40 +747,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "heater-core"
-version = "0.1.0"
-dependencies = [
- "keyring",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "heater-desktop"
-version = "0.2.0"
+name = "heater-remote"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "env_logger",
- "heater-core",
- "heater-runtime",
  "image",
- "log",
- "softbuffer",
- "tiny-skia 0.12.0",
- "winit",
-]
-
-[[package]]
-name = "heater-runtime"
-version = "0.1.0"
-dependencies = [
- "heater-core",
  "keyring",
  "log",
+ "reqwest",
+ "serde",
  "serde_json",
+ "softbuffer",
+ "thiserror 2.0.24",
+ "tiny-skia 0.12.0",
  "tungstenite",
+ "winit",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
-//! heater-runtime: connection management + state machine, shared by every UI
-//! shell (desktop/egui, Android). The UI never talks to the vendor cloud
+//! Connection layer: worker thread + state machine, shared by the GUI and
+//! the diagnostic probe. The UI never talks to the vendor cloud
 //! directly — it reads a [`Snapshot`] and calls the `act_*` methods.
 //!
 //! ## Threading
@@ -22,8 +22,8 @@ pub mod ws;
 
 pub use ws::{read_frame, write_frame};
 
-use heater_core::protocol::{Op, OP_PART_UPDATE, OP_STATUS_PUSH};
-use heater_core::{Action, Cloud, Device, HeaterState, Session, TimeOfDay};
+use crate::core::protocol::{Op, OP_PART_UPDATE, OP_STATUS_PUSH};
+use crate::core::{Action, Cloud, Device, HeaterState, Session, TimeOfDay};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -269,7 +269,7 @@ impl Handle {
     pub fn act_mode(&self, code: u32, temp: u32) {
         // 预约 (256) cannot be entered this way: `switch_mode` clears the
         // slot mask and the device then ignores the mode. Use `act_schedule`.
-        if code == heater_core::protocol::q::MODE_APPOINTMENT {
+        if code == crate::core::protocol::q::MODE_APPOINTMENT {
             dlog!("act_mode(256) refused — reservation mode needs act_schedule()");
             return;
         }
@@ -361,7 +361,7 @@ struct Link {
 impl Worker {
     fn run(mut self) {
         // Launch path: reuse a stored session if there is one.
-        match heater_core::store::load() {
+        match crate::core::store::load() {
             Ok(Some(s)) => self.session = Some(s),
             Ok(None) => {}
             Err(e) => dlog!("stored session unreadable: {e}"),
@@ -411,7 +411,7 @@ impl Worker {
         match msg {
             Msg::Shutdown => return false,
             Msg::Logout => {
-                let _ = heater_core::store::clear();
+                let _ = crate::core::store::clear();
                 self.session = None;
                 self.device = None;
                 self.optimistic = None;
@@ -427,7 +427,7 @@ impl Worker {
                     .and_then(|s| self.pick_device(&s).map(|d| (s, d)));
                 match r {
                     Ok((s, d)) => {
-                        if let Err(e) = heater_core::store::save(&s) {
+                        if let Err(e) = crate::core::store::save(&s) {
                             dlog!("cannot persist session: {e}");
                         }
                         let info = DeviceInfo {
@@ -460,12 +460,12 @@ impl Worker {
     }
 
     /// The first bound device. This remote only manages one heater.
-    fn pick_device(&self, s: &Session) -> heater_core::Result<Device> {
+    fn pick_device(&self, s: &Session) -> crate::core::Result<Device> {
         let mut list = self.cloud.devices(s)?;
         list.retain(|d| d.online || d.model.starts_with("E60"));
         list.into_iter()
             .next()
-            .ok_or_else(|| heater_core::Error::protocol("账号下没有绑定设备"))
+            .ok_or_else(|| crate::core::Error::protocol("账号下没有绑定设备"))
     }
 
     fn publish_device(&self, info: DeviceInfo) {
@@ -681,7 +681,7 @@ impl Worker {
                     dinfo!(
                         "ws login ok: power={} mode={} target={} current={} state={} remain={} fresh={} status={:?}",
                         s.power, s.mode_code, s.target_temp, s.current_temp,
-                        s.status.get(heater_core::protocol::reg::STATE).copied().unwrap_or(0),
+                        s.status.get(crate::core::protocol::reg::STATE).copied().unwrap_or(0),
                         s.water_remain, s.freshness, s.status
                     );
                 }
@@ -923,33 +923,33 @@ fn apply_optimistic(s: &HeaterState, action: &Action) -> HeaterState {
         Action::Power { on } => {
             n.power = *on;
             if !*on {
-                n.status[heater_core::protocol::reg::STATE] = 0;
+                n.status[crate::core::protocol::reg::STATE] = 0;
             }
         }
         Action::SetTemp { temp } => {
             n.target_temp = (*temp).clamp(
-                heater_core::protocol::TEMP_MIN,
-                heater_core::protocol::TEMP_MAX,
+                crate::core::protocol::TEMP_MIN,
+                crate::core::protocol::TEMP_MAX,
             );
             n.power = true;
         }
         Action::SwitchMode { code, temp } => {
             n.power = true;
             n.mode_code = *code;
-            n.mode_label = heater_core::protocol::reported_mode(*code).to_string();
+            n.mode_label = crate::core::protocol::reported_mode(*code).to_string();
             n.appointment_active = false;
             n.book_mask = 0;
             n.target_temp = *temp;
         }
         Action::Appointment { mask, temp, times } => {
             n.power = true;
-            n.mode_code = heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE;
+            n.mode_code = crate::core::protocol::P_MODE_APPOINTMENT_ACTIVE;
             n.mode_label = "预约中".to_string();
             n.appointment_active = true;
             n.book_mask = *mask & 0b111;
             n.target_temp = (*temp).clamp(
-                heater_core::protocol::TEMP_MIN,
-                heater_core::protocol::TEMP_MAX,
+                crate::core::protocol::TEMP_MIN,
+                crate::core::protocol::TEMP_MAX,
             );
             for (k, t) in times {
                 if let Some(slot) = n.schedule.slots.get_mut(*k as usize) {
@@ -967,10 +967,10 @@ fn apply_optimistic(s: &HeaterState, action: &Action) -> HeaterState {
 }
 
 /// Turn a core error into a one-line reason the UI can show as a toast.
-pub fn friendly(e: heater_core::Error) -> String {
+pub fn friendly(e: crate::core::Error) -> String {
     match e {
-        heater_core::Error::Network(_) => "网络不可用".into(),
-        heater_core::Error::Api(code, msg) => {
+        crate::core::Error::Network(_) => "网络不可用".into(),
+        crate::core::Error::Api(code, msg) => {
             if msg.contains("密码") || msg.contains("账号") {
                 "账号或密码错误".into()
             } else if code == 409 {
@@ -979,9 +979,9 @@ pub fn friendly(e: heater_core::Error) -> String {
                 format!("服务器拒绝（{code}）")
             }
         }
-        heater_core::Error::Captcha { .. } => "需要图形验证码，暂不支持".into(),
-        heater_core::Error::Protocol(m) => format!("协议异常：{m}"),
-        heater_core::Error::Storage(m) => format!("凭据存储异常：{m}"),
+        crate::core::Error::Captcha { .. } => "需要图形验证码，暂不支持".into(),
+        crate::core::Error::Protocol(m) => format!("协议异常：{m}"),
+        crate::core::Error::Storage(m) => format!("凭据存储异常：{m}"),
     }
 }
 #[cfg(test)]

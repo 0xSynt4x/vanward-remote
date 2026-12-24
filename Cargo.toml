@@ -1,6 +1,49 @@
-[workspace]
-resolver = "2"
-members = ["core", "runtime", "desktop"]
+[package]
+name = "heater-remote"
+version = "0.3.0"
+edition = "2021"
+description = "Minimal remote for the Vanward E60-A7Pro-33 water heater — pure Rust, CPU-rendered"
+license = "MIT"
+
+[[bin]]
+name = "heater-desktop"
+path = "src/main.rs"
+
+# Layer-by-layer probe against the real device: DNS / HTTPS / WSS handshake /
+# credential store / live state, and optional commands (`--act`).
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+# protocol layer
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots"] }
+# `windows-native` is NOT a default feature — without it keyring silently
+# falls back to an in-memory mock that "succeeds" but forgets everything.
+keyring = { version = "3", features = ["windows-native"] }
+# connection layer
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+log = "0.4"
+# UI shell: CPU-only rendering, no GPU, no webview
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.12"
+ab_glyph = "0.2"
+env_logger = "0.11"
+
+[features]
+default = []
+# Offscreen screenshot (HEATER_SHOT=<png>) without a desktop session.
+screenshot = ["dep:image"]
+
+[dependencies.image]
+version = "0.25"
+default-features = false
+features = ["png"]
+optional = true
 
 [profile.release]
 opt-level = "s"

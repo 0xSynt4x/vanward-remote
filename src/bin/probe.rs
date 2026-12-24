@@ -2,9 +2,9 @@
 //! HTTP+TLS to the API host, the WebSocket TLS handshake, and the Windows
 //! credential store. Prints PASS/FAIL per step with the underlying error.
 //!
-//!   cargo run --release -p heater-runtime --bin probe
+//!   cargo run --release --bin probe
 
-use heater_core::{Cloud, Error};
+use heater_remote::core::{Cloud, Error};
 use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,7 @@ fn main() {
 
     // 5. What the real app does at startup: is there a stored session?
     step("store::load()", || {
-        match heater_core::store::load() {
+        match heater_remote::core::store::load() {
             Ok(Some(_)) => Ok("a session is stored".into()),
             Ok(None) => Ok("no session (fresh install)".into()),
             Err(e) => Err(format!("{e}")),
@@ -97,7 +97,7 @@ fn main() {
     }
 }
 fn e2e(act: &str) {
-    use heater_runtime::{Conn, Handle};
+    use heater_remote::runtime::{Conn, Handle};
     println!("e2e: spawning runtime with the stored session…");
     let h = Handle::spawn();
     let t0 = Instant::now();
@@ -129,7 +129,7 @@ fn e2e(act: &str) {
     // `sched`: restore the reservation (slot 1 on at 08:54, 75℃) via the
     // single-command path the UI uses, then wait and read the final state.
     if act == "sched" {
-        use heater_core::TimeOfDay;
+        use heater_remote::core::TimeOfDay;
         let slots: [(TimeOfDay, bool); 3] = [
             (TimeOfDay { hour: 8, minute: 54 }, true),
             (TimeOfDay { hour: 1, minute: 26 }, false),
@@ -193,7 +193,7 @@ fn e2e(act: &str) {
 
 /// Wait up to 6 s for the device to confirm the last action, print the
 /// outcome, and print what the device reports afterwards.
-fn wait_confirm(h: &heater_runtime::Handle, what: &str) {
+fn wait_confirm(h: &heater_remote::runtime::Handle, what: &str) {
     let t1 = Instant::now();
     let mut outcome = "no confirmation within 6 s".to_string();
     let mut last_tick = Instant::now();
@@ -206,7 +206,7 @@ fn wait_confirm(h: &heater_runtime::Handle, what: &str) {
         }
         for ev in h.poll() {
             eprintln!("e2e: event {ev:?}");
-            if let heater_runtime::Event::Done { ok, message } = ev {
+            if let heater_remote::runtime::Event::Done { ok, message } = ev {
                 outcome = if ok { "CONFIRMED by device".into() } else { format!("FAILED: {message}") };
             }
         }

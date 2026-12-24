@@ -1,16 +1,32 @@
 """Fail if UI source uses a CJK char missing from the font subset list.
 
 A missing glyph renders as tofu (this bit us once with the two chars for
-"tomorrow" in the reserve target line). CI runs this before building;
-run it locally after adding UI strings:
+"tomorrow" in the reserve target line). Run it after adding UI strings:
 
     python assets/check_cjk.py
+
+Only the UI layer is scanned (main.rs and its modules). The protocol and
+connection layers never draw text, and `#[cfg(test)]` blocks are skipped
+because test fixtures ("浴室", "普通日志") are not UI strings.
 """
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+
+# Not part of the UI module tree.
+SKIP_DIRS = {"core", "runtime", "bin"}
+SKIP_FILES = {"lib.rs"}
+
+
+def strip_tests(text: str) -> str:
+    """Drop everything from the first `#[cfg(test)]` to the end of the file.
+    Every module in this crate keeps its tests last, so a prefix cut is
+    enough (and errs on the side of scanning less test-only text)."""
+    idx = text.find("#[cfg(test)]")
+    return text if idx < 0 else text[:idx]
 
 
 def main() -> int:
@@ -21,11 +37,22 @@ def main() -> int:
         return 1
     have = set(m.group(1))
 
+    if not SRC.is_dir():
+        print(f"source dir not found: {SRC}")
+        return 1
+
     missing = {}
-    for path in (ROOT / "desktop" / "src").rglob("*.rs"):
+    scanned = 0
+    files = 0
+    for path in sorted(SRC.rglob("*.rs")):
+        rel = path.relative_to(SRC)
+        if rel.parts[0] in SKIP_DIRS or path.name in SKIP_FILES:
+            continue
+        files += 1
         for lineno, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), 1
+            strip_tests(path.read_text(encoding="utf-8")).splitlines(), 1
         ):
+            scanned += 1
             code = line.split("//", 1)[0]
             for ch in code:
                 if "\u4e00" <= ch <= "\u9fff" and ch not in have:
@@ -39,7 +66,12 @@ def main() -> int:
             print(f"  {ch}  {', '.join(places[:4])}")
         print("Add them to CJK_TEXT and re-run assets/subset.py.")
         return 1
-    print("CJK subset list covers all UI strings.")
+    # Guard against the scan silently covering nothing (it once pointed at a
+    # directory that had been removed and still reported success).
+    if files == 0 or scanned == 0:
+        print(f"no UI source found under {SRC} — refusing to pass")
+        return 1
+    print(f"CJK subset list covers all UI strings ({files} files, {scanned} lines scanned).")
     return 0
 
 

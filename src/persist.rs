@@ -13,7 +13,7 @@
 //! load (first enabled slot's temperature wins, else the first slot's).
 
 use crate::app::{ReserveSetup, Slot};
-use heater_core::TimeOfDay;
+use heater_remote::core::TimeOfDay;
 use std::path::PathBuf;
 
 pub fn default_setup() -> ReserveSetup {

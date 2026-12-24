@@ -143,17 +143,6 @@ pub const DEVICE: Icon = Icon {
 pub const DEVICE_BODY: &str =
     "M9 3h6a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z";
 
-pub const MINUS: Icon = Icon {
-    paths: &["M6 12h12"],
-    circles: &[],
-    dim: &[],
-};
-pub const PLUS: Icon = Icon {
-    paths: &["M12 6v12M6 12h12"],
-    circles: &[],
-    dim: &[],
-};
-
 // ---- Path parser -----------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]

@@ -14,8 +14,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::protocol::*;
-use crate::{Error, Result};
+pub use super::protocol::*;
+use super::{Error, Result};
 
 const DEFAULT_HOST: &str = "https://rubyuserapi.vanward.com";
 const WS_PORT: u16 = 2301;

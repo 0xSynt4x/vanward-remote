@@ -10,9 +10,9 @@ use crate::geo::{Pos, Rect};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use tiny_skia::Color;
 
-const CJK_BYTES: &[u8] = include_bytes!("../../assets/cjk.ttf");
-const NUM_LIGHT_BYTES: &[u8] = include_bytes!("../../assets/num-light.ttf");
-const NUM_BYTES: &[u8] = include_bytes!("../../assets/num.ttf");
+const CJK_BYTES: &[u8] = include_bytes!("../assets/cjk.ttf");
+const NUM_LIGHT_BYTES: &[u8] = include_bytes!("../assets/num-light.ttf");
+const NUM_BYTES: &[u8] = include_bytes!("../assets/num.ttf");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {

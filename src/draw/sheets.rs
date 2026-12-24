@@ -10,7 +10,7 @@ use crate::hit::{self, Hit};
 use crate::icons;
 use crate::text::{Anchor, Family};
 use crate::theme;
-use heater_runtime::Conn;
+use heater_remote::runtime::Conn;
 use tiny_skia::{Color, Pixmap};
 
 fn sheet_card(px: &mut Pixmap, r: Rect, ppp: f32) {

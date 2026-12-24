@@ -1,7 +1,10 @@
-//! heater-core: the shared Rust heart of the Vanward water-heater remote.
+//! Protocol layer: the Vanward (万和) cloud — login, device list, HTTP
+//! control writes, the WebSocket frame codec, the two register layouts and
+//! the mode table. Everything here was recovered from the vendor app and
+//! confirmed on the real device; see `docs/protocol.md` and `AGENTS.md`.
 //!
-//! Platform-agnostic on purpose: the Windows desktop app (Tauri) and the
-//! Android app both link this crate and only differ in their UI shell.
+//! Dependency-light on purpose (serde, reqwest, keyring) so the connection
+//! layer and the diagnostic probe can both build on it.
 
 pub mod client;
 pub mod protocol;
