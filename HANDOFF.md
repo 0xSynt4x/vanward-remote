@@ -1,0 +1,195 @@
+# 交接说明 · CPU 渲染版界面（WIP）
+
+> 2026-12-24 停工交接。代码是**半成品**，本文只写真实状态，不美化。
+> 接手前先读：`AGENTS.md`（协议坑、两套寄存器布局）、`设计交付包`→本仓库 `design/`（设计说明）、`docs/protocol.md`。
+
+## 一句话现状
+
+纯 CPU 渲染（winit + softbuffer + tiny-skia + ab_glyph）的桌面壳**只画到第 1 步**：背景 + 温度圆环 + 中心文字能跑、能截图。信息卡、模式排、电源按钮、弹窗、登录页**全是空函数**。协议层完成且真机验证过，但新版界面**一次都没连过真机**。
+
+---
+
+## 项目结构
+
+Cargo workspace，三个 crate。`target/` 已忽略，不入库。
+
+### `core/` —— 协议库（稳定，真机验证过，这次没动）
+
+- `src/protocol.rs` —— WebSocket 帧编解码、P/Q 两套寄存器布局常量、模式表、`Command`（生成 `idx,val,…` 写入串）。依赖为零，14 个测试里大半在这。
+- `src/client.rs` —— HTTP 客户端：登录、设备列表（含家庭）、`autoLogin`、发指令；`HeaterState::from_status` 把 40 长 P 数组解成结构体。
+- `src/store.rs` —— session 持久化。Windows 走凭据管理器（`keyring` + `windows-native` feature，**不能去掉**，否则静默走内存 mock）。
+- `src/lib.rs` —— 错误类型 `Error`（网络 / 服务器拒绝 / 验证码 / 协议 / 存储）。
+
+### `runtime/` —— 连接层（新写，编译过、单元测试过，**未真机验证**）
+
+- `src/lib.rs` —— `Handle`（UI 持有）+ 工作线程 `Worker`。工作线程独占阻塞 socket 跑「autoLogin → 连 wss → 等 0.8s → 发登录帧 → 收状态 → 60s 心跳」，控制指令走 HTTP 串行发。乐观更新：HTTP 成功即按预期状态上屏，设备上报一致才算确认，4 秒没等到回滚并报「设备未响应」。还提供 `Handle::demo()` 给截图/演示用，不连网。
+- `src/ws.rs` —— 在 tungstenite 上收发厂商的 `[op][len][json]` 二进制帧；读超时返回 `None` 让线程回头处理 UI 消息。
+
+### `desktop/` —— 界面壳（纯 CPU，**半成品**）
+
+| 文件 | 负责 | 状态 |
+|---|---|---|
+| `src/main.rs` | winit 事件循环、softbuffer 上屏、DWM 圆角、截图模式、重画调度 | 能跑；留有调试打印 |
+| `src/app.rs` | 全部状态、动画缓动、交互逻辑（拖环/滚轮/模式/开关机/弹窗/登录） | 逻辑写了，但只有圆环部分被验证 |
+| `src/canvas.rs` | 每帧入口：建 Pixmap → 调 draw → 打包成 softbuffer 要的 `0x00RRGGBB`；内嵌字体单例 | 能跑 |
+| `src/theme.rs` | 设计令牌：颜色、几何常量、模式表、温度色标、缓动函数 | 有测试 |
+| `src/text.rs` | ab_glyph 排版画字；按字符选字体（ASCII→Inter，其余→Noto Sans SC）；`draw_centered` 按墨迹居中 | 能跑 |
+| `src/icons.rs` | 手写 SVG 路径解析器 + tiny-skia 描边，路径照抄 `design/icons.svg` | 有测试，通过 |
+| `src/geo.rs` | `Pos` / `Rect` | 完成 |
+| `src/hit.rs` | 命中测试：所有可点区域的矩形 | 写了，未逐个验证 |
+| `src/draw/mod.rs` | 绘制入口 + 分阶段计时日志 | 完成 |
+| `src/draw/bg.rs` | 背景渐变/顶部微光/底部水光（逐像素）+ 圆环（128 段弧、光晕、柔光盘、白点）+ 中心文字 | 能跑，有视觉问题见下 |
+| `src/draw/cards.rs` | 剩余热水 / 新鲜度 | **空函数** |
+| `src/draw/modes.rs` | 7 个模式 | **空函数** |
+| `src/draw/power.rs` | 电源按钮 | **空函数** |
+| `src/draw/sheets.rs` | 预约弹窗 / 时间选择器 / 设置 / 登录页 | **空函数** |
+| `src/draw/topbar.rs` | 顶栏（连接点、齿轮、最小化、关闭）+ toast | **空函数** |
+
+### `assets/` —— 内嵌字体
+
+- `cjk.ttf`（119 KB）—— Noto Sans SC，子集化到界面用到的 ~150 个汉字 + ASCII。OFL 开源。
+- `num-light.ttf`（82 KB）/ `num.ttf`（81 KB）—— Inter Light / Regular，子集化到 ASCII + 符号。OFL 开源。
+- `subset.py` —— 重新子集化的脚本。**界面加了新汉字就要重跑它**，否则显示豆腐块。它从 `C:\Windows\Fonts\NotoSansSC-VF.ttf` 和 `assets/inter/extras/ttf/Inter-*.ttf` 读源字体；Inter 的解压目录已删，重跑前要重新下载 Inter 4.1。
+
+### 其它
+
+- `reference/` —— 万和官方 app 的 JS bundle 和云端 H5 控制页，协议逆向的原始依据。第三方代码，体积大。
+- `协议逆向方法.md`、`设计需求.md`、`AGENTS.md` —— 项目文档。
+
+---
+
+## 构建与运行
+
+**环境**：Windows 11（DWM 圆角依赖 11；10 上窗口会是直角，其它功能不受影响）、Rust stable（本机 1.100）、MSVC 工具链。
+
+```powershell
+# 在仓库根目录
+cargo test -p heater-core -p heater-runtime      # 协议层 + 连接层测试：16 个
+cargo test -p heater-desktop                     # 界面层单元测试（色标、图标路径）
+
+cargo run -p heater-desktop                      # 调试运行（有控制台）
+cargo run --release -p heater-desktop            # 正式运行
+
+cargo build --release -p heater-desktop --features screenshot   # 带截图功能编译
+```
+
+### 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `RUST_LOG` | 日志级别。`warn` 默认；`heater_desktop=debug` 会打印每帧各阶段耗时 |
+| `HEATER_DEMO` | 演示模式，**不连网**，直接画一个固定状态。取值：`heating` `keep` `standby` `off` `reserve` `time` `settings` `login`。不设则正常走登录 |
+| `HEATER_SHOT` | 截图模式。给一个 PNG 路径，渲染若干帧后存图并退出。需要 `--features screenshot`。本机开发会话截不了屏，所以用它来看效果 |
+
+```powershell
+# 例：看加热态
+$env:HEATER_DEMO='heating'; $env:HEATER_SHOT="$env:TEMP\shot.png"
+cargo run --release -p heater-desktop --features screenshot
+```
+
+**注意**：`main.rs` 里截图帧数现在是 `shot_frames == 12`（第 123 行），这是调性能时改的，12 帧时动画还没到位。要看稳定态改回 90–150。
+
+### 真机登录
+
+不设 `HEATER_DEMO` 启动 → 显示登录页（**目前是空的**，见下）→ 输手机号密码 → session 存 Windows 凭据管理器 → 下次启动自动进主界面。密码不经过任何文件。**万和单账号单会话**，调试别和手机 app 登同一个号，会互相顶掉。
+
+---
+
+## 当前真实状态（界面）
+
+### 画出来了、看着对的
+
+- 窗口 340×500 无边框，DWM 圆角
+- 背景纵向三段渐变 `#161e2a → #10151e → #0d1219`，线性空间合成
+- 顶部冷蓝微光
+- 圆环轨道（整圈 3.5px，6% 白）
+- 渐变弧：从 12 点顺时针，128 段逐段取色，35℃ 在 12 点、75℃ 转满一圈；按 SVG 的左下→右上线性渐变取色
+- 弧的三层柔光（线宽 +6/+12/+20px，透明度递减）
+- 弧端白点 + 投影；拖动时有热光
+- 状态行（火苗 + 「加 热 中」）、「当前水温」说明字
+- 大字当前水温：Inter Light 70px，按墨迹对圆心居中，颜色跟温度色标
+- ℃ 挂数字右上角
+- 发丝分隔线（34px 渐隐）
+- 目标行分段上色：「目标 50° ↑4°」
+
+### 没画对 / 没画的（按我最后的判断）
+
+1. **底部水光看不见。** 加热态设计是底部一片暖橙微光，截图里底部是平的。`a_glow_bottom` 的目标 alpha 是 0.20，在线性空间加到已经不亮的底色上，可能太弱；也可能椭圆参数（中心在面板底下方 130px、半径 0.7×340 × 210）算得让光大多落在面板外。**没定位到是哪个。**
+2. **柔光盘几乎看不出。** 设计是环内一圈从中心 38% 位置散开的白光（峰值 5.5% 不透明度）。我用 36 层同心圆叠加，叠加后的实际亮度没验证过，截图里看不出来。
+3. **整体比设计稿暗。** 同样的 hex，浏览器里看着亮、这里看着暗。背景是按线性空间加光再转回 sRGB，但底色三段渐变的插值我也放在线性空间做了，而 CSS 的渐变是在 sRGB 空间插值的——中段会比预期暗。这是一个明确可疑点，**没改**。
+4. **状态行和「当前水温」挨得近。** 两行中心差 15.5px，字高 11/10px。设计稿 CSS 行高是 16/15 但有 flex gap。
+5. **大字居中：我判断是对的，但寒哥看截图说偏左。** 实现是按墨迹（glyph 轮廓框）居中，不是按 advance 框。如果是偏左，可能是 `℃` 挂在右侧把视觉重心拉过去了，或者墨迹框算错。**没量像素验证。**
+6. **信息卡、模式排、电源按钮、顶栏、toast、预约弹窗、时间选择器、设置弹窗、登录页——全部没画。** 对应的 `draw/*.rs` 是空函数。但 `app.rs` 里它们的交互逻辑和 `hit.rs` 里的命中区域都写了，接手时画出来就能接上。
+7. **连接指示灯、齿轮、最小化、关闭按钮没画**——顶栏是空的。所以现在**没法关窗口**（只能 Alt+F4 或任务管理器），也没法拖（拖动靠点到空白区触发 `drag_window`，这个逻辑在，但顶栏没画所以只能从面板空白处拖）。
+
+---
+
+## 性能现状
+
+release 版，`HEATER_DEMO=heating`，340×500，单帧：
+
+| 阶段 | 耗时 |
+|---|---|
+| 背景（170k 像素逐个 powf + sqrt） | ~5.1 ms |
+| 圆环（约 500 次 `fill_path` / `stroke_path`） | ~11.5 ms |
+| 中心文字（70px 大字 coverage 光栅化 + 合成） | ~11.8 ms |
+| **合计** | **~28 ms / 帧** |
+
+静止时**不重画、不占 CPU**（`ControlFlow::Wait`，只有 `needs_redraw` 或 `animating` 才请求下一帧）。动画期间约 30–35 fps。
+
+**瓶颈判断**：
+- 圆环：36 层柔光盘 + 128 段弧 × 4 遍（3 层光晕 + 本体）≈ 550 次独立路径调用，每次 tiny-skia 都走完整光栅化。**改进方向**：128 段合成一条 path 再 stroke（颜色渐变会丢，可改成 8–16 段分组），柔光盘改成逐像素径向渐变混进背景那一遍里。
+- 文字：大字每帧重新光栅化。数字不变时可以缓存 glyph 位图。
+- 背景：可以用查找表替代逐像素 `powf`。
+
+**未解释的异常**：有一次 release 版 30 秒只跑了 64 帧（约 470 ms/帧），另一次 40 秒没跑完 150 帧。但同样的二进制 12 帧只用 265 ms。怀疑和本机开发会话里 DWM 不给窗口发 `RedrawRequested`、`request_redraw` 被节流有关（这个会话截不了屏，窗口可能不在可见桌面）。**在正常桌面会话里没测过，不能下结论。**
+
+debug 版每帧约 600 ms，没法用，只能 release 跑。
+
+---
+
+## 已知 bug 和没解决的问题
+
+1. **界面从没连过真机。** `runtime` 的 socket 循环、乐观更新、确认/回滚全靠读代码和两个单元测试，一次真实连接都没跑过。
+2. **登录页是空的**，所以正常模式（不设 `HEATER_DEMO`）启动后什么都看不到，也登不了。
+3. **顶栏空的**，关不了窗、看不到连接状态。
+4. **`main.rs` 留着 3 条调试 `eprintln!`**（第 106 行每帧打一条计时；第 142、160 行启动时各打一条）。正式版要删。
+5. **截图帧数是 12**（第 123 行），应该是 90–150。
+6. **`app.rs` 的 `activate` 里 `Hit::Phone | Hit::Password => self.focus = Some(h)`** 写在 `_ => {}` 之前，但 `focus` 字段在 `pointer_down` 时没清，切换焦点的行为没验证。
+7. **预约弹窗的「确认」按钮命中区**（`hit.rs`）按右上角 48×22 算，和 `app.rs` 里 `sheet_rect` 的高度 172 是分开写的，**没验证两者对得上**。
+8. **`app.rs::demo_state` 的 `login` 分支**把 `POWER` 设 0 但仍塞了一个 state；`tick` 里「有连接+有状态就跳主界面」的逻辑在 demo 模式下可能把 login 页踢走。**没验证**（登录页本来也是空的）。
+9. **窗口是在 `resumed` 里用 `el.create_window` 建的**（winit 0.30 推荐写法）。编译时仍有一条 `EventLoop::create_window` 已废弃的警告，是 winit 自己内部触发的，不是我们调的。
+10. **字体子集是硬编码的字符串清单**（`assets/subset.py` 里的 `CJK_TEXT`）。界面加了新字（比如新的 toast 文案）就会显示方框。重跑脚本前要先更新这个清单。
+11. **`℃` 符号**走 CJK 字体（Noto Sans SC），和数字（Inter）不是一套，视觉上可能不协调。设计稿用的是 DIN Alternate / Segoe UI 的 ℃。
+12. **设计稿要求窗口透明圆角**，softbuffer 在 Windows 上不支持透明（走 `CreateDIBSection` + `BitBlt`，丢 alpha）。我改成了不透明窗口 + DWM 系统圆角。Win11 上效果接近，但**圆角是 DWM 的固定半径（约 8px），不是设计的 18px**，而且 Win10 上没圆角。
+13. **拖动窗口**：靠「点到空白区触发 `drag_window`」。圆环的命中区是环带 ±18px，圆心文字区不算控件，所以点大字能拖。**没实测。**
+14. **`runtime::Worker::pick_device`** 取第一个 `online || model.starts_with("E60")` 的设备——如果账号下有多台设备会拿错。寒哥家只有一台，暂时没事。
+15. **`Handle` 不能 Clone**（里面有 `Receiver`），整个 app 只能持一份。当前代码是这么用的，没问题，但接手别想着多处持有。
+16. **`runtime` 的 `Msg::Session` 变体没人构造**，死代码，警告。
+
+---
+
+## 协议层（`core/`）在哪、完成度
+
+**位置**：`core/src/`。**完成度：完成。** 这是上一轮就做好的，这次一行没改，16 个测试（core 14 + runtime 2）在推送的树上刚跑过，全过。
+
+### 真机验证过的
+
+- **登录** `POST /api/user/login {mobile,password,code}`，密码明文，响应 PascalCase。
+- **设备列表**：个人绑定 + 家庭（`userGetFamilyList` → `userGetFamilyDeviceDetailList`）。
+- **`autoLogin` 必须在连 WebSocket 之前调**，否则 socket 回 `Error 1102`。
+- **控制走 HTTP** `sendCtrlCommandToDevice {uuid,token,deviceId,command}`，`command` 是稀疏 `idx,val,idx,val`，成功回 200 空 body。
+- **WebSocket** `wss://rubyusercomet.vanward.com:2301/ws`，帧 `[op:1B][len:4B BE][JSON]`；连上等 0.8s 发 op0 `{Id,Token}`，回应就带 `Devices[].Status`；op34 是状态推送；心跳 op10 每 60s。**别发 op3、别在登录前发心跳。**
+- **两套寄存器布局**：报状态用 P 布局（40 长），收指令用 Q 布局（稀疏对）。拿 P 数据直接写会指哪儿都不对——曾经因此关机三次。
+- **模式表**：普通 1(42) · 瀑布洗 12(80) · 速热洗 3(42) · 健康浴 10(80) · 省电浴 32(45) · 峰谷节能 4(42) · 预约 256(75)。**智慧洗 40 写入没通过**（切了没反应）。
+- **温度**：可设 35–75，固定模式写 80（不能被 clamp 砍掉）。当前水温是实测值，显示时不要裁剪。
+- **预约**：时间存在 `[12..17]`，**只在预约模式（P[4]=11）下可读**；切回普通模式这几个寄存器被回收存时钟，所以「预约每次打开都不一样」。改时间必须槽关着：`8,h,9,m`。
+- **关机** `0,0,19,0` · 开机 `0,1` · 设温 `0,1,4,T`。
+
+详细字段和踩坑记录在 `AGENTS.md` 和 `协议逆向方法.md`。
+
+### 没验证 / 没做的
+
+- 图形验证码（登录 409）—— 识别到会报错，但没法输入验证码。
+- 智慧洗写入格式。
+- `runtime/`（连接层）整体——见上，一次没连过真机。
