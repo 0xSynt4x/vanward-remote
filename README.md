@@ -9,7 +9,7 @@
 
 ## 下载使用
 
-到 [Releases](https://github.com/0xSynt4x/vanward-remote/releases) 下载 exe，Windows 10/11 x64 直接运行，输入「万和智能」的手机号和密码即可。单文件约 4.3 MB，不用安装。
+到 [Releases](https://github.com/0xSynt4x/vanward-remote/releases) 下载 exe，Windows 10/11 x64 直接运行，输入「万和智能」的手机号和密码即可。单文件约 4.9 MB，不用安装。
 
 - exe 未做代码签名，Windows SmartScreen 可能提示，点「更多信息 → 仍要运行」；介意的话自己编译：`cargo build --release`
 - session 存在 Windows 凭据管理器，密码不落盘
