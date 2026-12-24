@@ -2,7 +2,7 @@
 
 万和智能电热水器 PC 遥控器 —— 纯 Rust、纯 CPU 渲染，不用打开手机 app。
 
-<p align="center"><img src="docs/preview.svg" width="340" alt="vanward-remote 界面预览"></p>
+<p align="center"><img src="vanher.png" width="340" alt="vanward-remote 界面预览"></p>
 
 
 > 状态：协议已全部逆向并验证，PC 已能遥控真机；界面按设计稿实现中。
