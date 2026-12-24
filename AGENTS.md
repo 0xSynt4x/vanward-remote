@@ -1,34 +1,32 @@
 # 热水器遥控 · 万和 E60-A7Pro-33 极简遥控
 
-> 寒哥家的万和电热水器 E60-A7Pro-33（系列 A7Pro），官方 app「万和智能」预约功能混乱，自做一个只管这一台机器的遥控。
-> Rust 核心（协议层，完成）+ 界面（**等寒哥拿回专业设计稿后按稿重写**）。
+> 万和电热水器 E60-A7Pro-33（系列 A7Pro），官方 app「万和智能」预约功能混乱，自做一个 PC 遥控。
+> 纯 Rust：协议层（core）+ 连接层（runtime）+ 纯 CPU 渲染界面（desktop，winit + softbuffer + tiny-skia）。**不要用 Tauri/WebView，不要用 GPU 渲染。**
 
-## 🔴 当前状态与规矩（2026-12-24）
+## 当前状态（2026-12-24）
 
-- **界面不要动**。寒哥对自建的 Tauri 界面不满意（「槽点太多」「连退出都有两处」「我描述的发光根本没渲染」），正在找专业设计。**拿到设计稿后按稿用 Rust 原生 UI（egui）重写**——寒哥明确要 Rust 画界面，**不要再用 Tauri/WebView**。
-- 🔴 **别抢跑**：寒哥说「搬迁收尾」就只做搬迁收尾，别顺手决定重写。改 UI 前先截图自己看，别描述不存在的东西。
-- **现在能用的成品** `热水器遥控.exe`（Tauri 版，界面旧但功能全，8.1MB）。桌面有快捷方式。**它的源码已删**，只剩 exe；要改就等设计稿重写。
-- **`设计需求.md`** —— 给设计师的功能说明，和 exe 放一起。
+- **已可用，真机验证**：登录、状态推送、调温、切模式、预约（3 槽 + 统一温度、一条指令下发）、开关机全部在 E60-A7Pro-33 真机上验证过。
+- 界面按 `design/` 设计稿实现：340×500 无边框、拖圆环调温（松手才下发一次）、7 模式纯图标 + 悬停提示、预约弹窗统一温度滑杆。
+- 已知限制：图形验证码（409）未做；多设备取第一个在线/E60 设备；智慧洗写入未通过没做；Win10 窗口直角。
+- 改 UI 先离屏截图自己看（`HEATER_DEMO=<state> HEATER_SHOT=<png> cargo run --release -p heater-desktop --features screenshot`），别描述不存在的东西。
+- 界面加新汉字必须同步 `assets/subset.py` 的 `CJK_TEXT` 并重跑子集化，否则显示豆腐块（「明天」漏过一次）。
 
 ## 目录
 
 ```
-G:\AI\WorkSpace\热水器遥控\
-├─ 热水器遥控.exe     现在能用的成品（旧 UI）
-├─ 设计需求.md         给设计师的
-├─ AGENTS.md           本文件
-├─ Cargo.toml/.lock    workspace（目前只有 core）
-├─ core/               Rust 协议库：登录、设备、WebSocket 读、HTTP 写、模式表 —— 14 测试全过，真机验证
-└─ reference/          协议逆向的原始依据（万和改协议时回来查）
-   ├─ vanward-app-3.0.0-main.js                 官方 app JS bundle
-   └─ vanward-ctrl-page-E60-A7Pro-33-v1.0.9.html 云端 H5 控制页（写入格式全在这）
+├─ core/       协议库：登录、设备、WebSocket 读、HTTP 写、模式表（真机验证）
+├─ runtime/    连接层：工作线程、乐观更新/确认/回滚、指令合并
+├─ desktop/    界面壳：纯 CPU 渲染、交互、预约槽本机持久化
+├─ assets/     内嵌字体子集（Noto Sans SC 500 + Inter，OFL）+ subset.py
+├─ design/     可交互设计稿 + 设计说明 + 图标集
+├─ docs/       protocol.md 逆向文档、screenshots/ 成品截图
+└─ reference/  官方 app JS / H5 控制页（版权代码，不入库，.gitignore 排除；照 docs/protocol.md 自取）
 ```
 
-- **构建/测试** `cargo test -p heater-core`。
-- **调试日志**（旧 exe）设环境变量 `HEATER_LOG=1` 再启动，写到 `%TEMP%\heater-ws.log`。
-- **看界面**：`PrintWindow` 抓的是缓存不可信；用 UI Automation 读 DOM：`AutomationElement::FromHandle($p.MainWindowHandle)` + `FindAll(Descendants, TrueCondition)`，按钮用 `InvokePattern`。
-- **调试别和桌面 app 同时登一个号**——万和单账号单会话，会互相顶掉。寒哥有第二个账号（家庭成员）专给我调试用。
-- 登录由寒哥自己输，密码不经过我。session 存 Windows 凭据管理器（`keyring` 3 必须开 `windows-native` feature，否则静默走内存 mock）。
+- **构建/测试** `cargo test --release`；正式运行 `cargo run --release -p heater-desktop`。
+- **调试日志** `%APPDATA%\heater-remote\log.txt`（凭据已抹除）。
+- **调试别和桌面 app 同时登一个号**——万和单账号单会话，会互相顶掉。用家庭成员小号调试。
+- session 存 Windows 凭据管理器（`keyring` 3 必须开 `windows-native` feature，否则静默走内存 mock）。
 
 ## 协议（全部在真服务器/真机上验证过）
 
@@ -61,7 +59,7 @@ G:\AI\WorkSpace\热水器遥控\
 
 ## 待办
 
-- [ ] **按设计稿用 egui 重写界面**（等寒哥）
 - [ ] 智慧洗（40）写入格式
-- [ ] Android APK（需 JDK17 + SDK/NDK）
-- [ ] 定时任务
+- [ ] 图形验证码（409）输入
+- [ ] 多设备手动选择
+- [ ] 其他型号/家电适配（等有设备验证，欢迎 PR）
