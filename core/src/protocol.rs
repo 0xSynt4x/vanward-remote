@@ -256,16 +256,16 @@ impl Command {
         Self::new([(q::POWER, 1), (q::TARGET_TEMP, t.clamp(TEMP_MIN, TEMP_MAX))])
     }
 
-    /// Enter appointment mode with the given slot bitmask and temperature.
-    /// Slots whose time is `Some` are written too — only do that for slots
-    /// that are currently *off* (the device refuses a time change while a
-    /// slot is on).
+    /// Enter appointment mode with the given slot bitmask and temperature,
+    /// writing every supplied slot time in the same sparse command.
+    ///
+    /// Pair order matters: all slot times first, then mask / mode /
+    /// temperature. That preserves the old three-step sequence's ordering
+    /// (times land before the slots are enabled) without three separate
+    /// HTTP commands — the heater beeps once per command, and the vendor
+    /// app likewise sends one sparse command.
     pub fn appointment(mask: u32, temp: u32, slots: &[Option<TimeOfDay>; 3]) -> Self {
-        let mut pairs = vec![
-            (q::BOOK_FLAG, mask & 0b111),
-            (q::MODE, q::MODE_APPOINTMENT),
-            (q::TARGET_TEMP, temp.clamp(TEMP_MIN, TEMP_MAX)),
-        ];
+        let mut pairs = Vec::new();
         for (k, t) in slots.iter().enumerate() {
             if let Some(t) = t {
                 let (h, m) = q::SLOT[k];
@@ -273,6 +273,11 @@ impl Command {
                 pairs.push((m, t.minute as u32));
             }
         }
+        pairs.extend([
+            (q::BOOK_FLAG, mask & 0b111),
+            (q::MODE, q::MODE_APPOINTMENT),
+            (q::TARGET_TEMP, temp.clamp(TEMP_MIN, TEMP_MAX)),
+        ]);
         Self::new(pairs)
     }
 
@@ -367,7 +372,21 @@ mod tests {
         assert_eq!(Command::target_temp(75).to_wire(), "0,1,4,75");
         assert_eq!(Command::target_temp(99).to_wire(), "0,1,4,75"); // clamped
         let c = Command::appointment(1, 75, &[Some(TimeOfDay::new(7, 30).unwrap()), None, None]);
-        assert_eq!(c.to_wire(), "1,1,2,256,4,75,8,7,9,30");
+        assert_eq!(c.to_wire(), "8,7,9,30,1,1,2,256,4,75");
+        let all = Command::appointment(
+            0b111,
+            45,
+            &[
+                Some(TimeOfDay::new(7, 0).unwrap()),
+                Some(TimeOfDay::new(19, 30).unwrap()),
+                Some(TimeOfDay::new(22, 15).unwrap()),
+            ],
+        );
+        assert_eq!(
+            all.to_wire(),
+            "8,7,9,0,10,19,11,30,12,22,13,15,1,7,2,256,4,45",
+            "one command: all times first, then mask/mode/temp"
+        );
         assert_eq!(Command::slot_time(1, TimeOfDay::new(14, 0).unwrap()).to_wire(), "10,14,11,0");
         assert_eq!(Command::normal_mode(42).to_wire(), "0,1,1,0,2,1,4,42");
         assert_eq!(Command::switch_mode(12, 80).to_wire(), "0,1,1,0,2,12,4,80");

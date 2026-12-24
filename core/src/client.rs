@@ -401,7 +401,7 @@ mod tests {
             r#"{"type":"appointment","mask":1,"temp":75,"times":[[0,{"hour":7,"minute":30}]]}"#,
         )
         .unwrap();
-        assert_eq!(a.command().to_wire(), "1,1,2,256,4,75,8,7,9,30");
+        assert_eq!(a.command().to_wire(), "8,7,9,30,1,1,2,256,4,75");
 
         let p: Action = serde_json::from_str(r#"{"type":"power","on":false}"#).unwrap();
         assert_eq!(p.command().to_wire(), "0,0,19,0");
