@@ -29,7 +29,12 @@ impl Rect {
         Self { x, y, w, h }
     }
     pub const fn from_center(c: Pos, w: f32, h: f32) -> Self {
-        Self { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }
+        Self {
+            x: c.x - w / 2.0,
+            y: c.y - h / 2.0,
+            w,
+            h,
+        }
     }
     pub fn contains(self, p: Pos) -> bool {
         p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h
@@ -42,9 +47,6 @@ impl Rect {
     }
     pub fn right(self) -> f32 {
         self.x + self.w
-    }
-    pub fn top(self) -> f32 {
-        self.y
     }
     pub fn bottom(self) -> f32 {
         self.y + self.h

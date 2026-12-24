@@ -3,7 +3,7 @@
 //! into polylines; paths come verbatim from `设计交付包/icons.svg`.
 
 use crate::geo::Rect;
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap};
 
 #[derive(Clone, Copy)]
 pub struct Icon {
@@ -110,20 +110,49 @@ pub const GEAR: Icon = Icon {
     circles: &[(12.0, 12.0, 3.2, 1.0)],
     dim: &[],
 };
-pub const MINIMIZE: Icon = Icon { paths: &["M5 12h14"], circles: &[], dim: &[] };
-pub const CLOSE: Icon = Icon { paths: &["M6 6l12 12M18 6L6 18"], circles: &[], dim: &[] };
+pub const MINIMIZE: Icon = Icon {
+    paths: &["M5 12h14"],
+    circles: &[],
+    dim: &[],
+};
+pub const CLOSE: Icon = Icon {
+    paths: &["M6 6l12 12M18 6L6 18"],
+    circles: &[],
+    dim: &[],
+};
 
-pub const PHONE: Icon = Icon { paths: &["M9.5 7.5h5M9.5 11h5M10.5 18.5h3"], circles: &[], dim: &[] };
+pub const PHONE: Icon = Icon {
+    paths: &["M9.5 7.5h5M9.5 11h5M10.5 18.5h3"],
+    circles: &[],
+    dim: &[],
+};
 pub const PHONE_BODY: &str =
     "M9.5 2.5h5a2.5 2.5 0 0 1 2.5 2.5v14a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 19V5a2.5 2.5 0 0 1 2.5-2.5z";
-pub const LOCK: Icon = Icon { paths: &["M8 10.5V8a4 4 0 0 1 8 0v2.5"], circles: &[], dim: &[] };
+pub const LOCK: Icon = Icon {
+    paths: &["M8 10.5V8a4 4 0 0 1 8 0v2.5"],
+    circles: &[],
+    dim: &[],
+};
 pub const LOCK_BODY: &str =
     "M7.5 10.5h9A2.5 2.5 0 0 1 19 13v5a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 18v-5a2.5 2.5 0 0 1 2.5-2.5z";
-pub const DEVICE: Icon = Icon { paths: &["M9.5 7.5h5M9.5 11h5"], circles: &[], dim: &[] };
-pub const DEVICE_BODY: &str = "M9 3h6a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z";
+pub const DEVICE: Icon = Icon {
+    paths: &["M9.5 7.5h5M9.5 11h5"],
+    circles: &[],
+    dim: &[],
+};
+pub const DEVICE_BODY: &str =
+    "M9 3h6a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z";
 
-pub const MINUS: Icon = Icon { paths: &["M6 12h12"], circles: &[], dim: &[] };
-pub const PLUS: Icon = Icon { paths: &["M12 6v12M6 12h12"], circles: &[], dim: &[] };
+pub const MINUS: Icon = Icon {
+    paths: &["M6 12h12"],
+    circles: &[],
+    dim: &[],
+};
+pub const PLUS: Icon = Icon {
+    paths: &["M12 6v12M6 12h12"],
+    circles: &[],
+    dim: &[],
+};
 
 // ---- Path parser -----------------------------------------------------------
 
@@ -139,9 +168,23 @@ struct Cursor {
     sy: f32,
 }
 
+thread_local! {
+    static FLAT_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<Vec<(f32, f32)>>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Flatten `d` into polylines (24×24 space). Supports the commands the
-/// icon set uses: M L H V C S A Z (upper and lower case).
-fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
+/// icon set uses: M L H V C S A Z (upper and lower case). Cached.
+fn flatten(d: &str) -> std::rc::Rc<Vec<Vec<(f32, f32)>>> {
+    if let Some(v) = FLAT_CACHE.with(|c| c.borrow().get(d).cloned()) {
+        return v;
+    }
+    let v = std::rc::Rc::new(flatten_uncached(d));
+    FLAT_CACHE.with(|c| c.borrow_mut().insert(d.to_string(), v.clone()));
+    v
+}
+
+fn flatten_uncached(d: &str) -> Vec<Vec<(f32, f32)>> {
     let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut cur: Vec<(f32, f32)> = Vec::new();
     let mut c = Cursor::default();
@@ -149,7 +192,10 @@ fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
     let mut cmd = ' ';
 
     fn skip_ws(it: &mut std::iter::Peekable<std::str::Chars>) {
-        while it.peek().map_or(false, |ch| ch.is_whitespace() || *ch == ',') {
+        while it
+            .peek()
+            .map_or(false, |ch| ch.is_whitespace() || *ch == ',')
+        {
             it.next();
         }
     }
@@ -173,8 +219,11 @@ fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
         s.parse::<f32>().ok()
     }
 
-    let mut push = |cur: &mut Vec<(f32, f32)>, p: (f32, f32)| {
-        if cur.last().map_or(true, |l| (l.0 - p.0).hypot(l.1 - p.1) > 1e-4) {
+    let push = |cur: &mut Vec<(f32, f32)>, p: (f32, f32)| {
+        if cur
+            .last()
+            .map_or(true, |l| (l.0 - p.0).hypot(l.1 - p.1) > 1e-4)
+        {
             cur.push(p);
         }
     };
@@ -225,12 +274,26 @@ fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
                 push(&mut cur, (c.x, c.y));
             }
             'C' | 'c' => {
-                let (x1, y1, x2, y2, x, y) = match (f(&mut chars), f(&mut chars), f(&mut chars), f(&mut chars), f(&mut chars), f(&mut chars)) {
-                    (Some(a), Some(b), Some(c2), Some(d2), Some(e), Some(g)) => (a, b, c2, d2, e, g),
+                let (x1, y1, x2, y2, x, y) = match (
+                    f(&mut chars),
+                    f(&mut chars),
+                    f(&mut chars),
+                    f(&mut chars),
+                    f(&mut chars),
+                    f(&mut chars),
+                ) {
+                    (Some(a), Some(b), Some(c2), Some(d2), Some(e), Some(g)) => {
+                        (a, b, c2, d2, e, g)
+                    }
                     _ => break,
                 };
                 let (p0, p1, p2, p3) = if rel {
-                    ((c.x, c.y), (c.x + x1, c.y + y1), (c.x + x2, c.y + y2), (c.x + x, c.y + y))
+                    (
+                        (c.x, c.y),
+                        (c.x + x1, c.y + y1),
+                        (c.x + x2, c.y + y2),
+                        (c.x + x, c.y + y),
+                    )
                 } else {
                     ((c.x, c.y), (x1, y1), (x2, y2), (x, y))
                 };
@@ -243,10 +306,11 @@ fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
                 c.y = p3.1;
             }
             'S' | 's' => {
-                let (x2, y2, x, y) = match (f(&mut chars), f(&mut chars), f(&mut chars), f(&mut chars)) {
-                    (Some(a), Some(b), Some(e), Some(g)) => (a, b, e, g),
-                    _ => break,
-                };
+                let (x2, y2, x, y) =
+                    match (f(&mut chars), f(&mut chars), f(&mut chars), f(&mut chars)) {
+                        (Some(a), Some(b), Some(e), Some(g)) => (a, b, e, g),
+                        _ => break,
+                    };
                 let p1 = (2.0 * c.x - c.cx, 2.0 * c.y - c.cy);
                 let (p2, p3) = if rel {
                     ((c.x + x2, c.y + y2), (c.x + x, c.y + y))
@@ -273,7 +337,9 @@ fn flatten(d: &str) -> Vec<Vec<(f32, f32)>> {
                     f(&mut chars),
                     f(&mut chars),
                 ) {
-                    (Some(a), Some(b), Some(c2), Some(d2), Some(e), Some(g), Some(h)) => (a, b, c2, d2, e, g, h),
+                    (Some(a), Some(b), Some(c2), Some(d2), Some(e), Some(g), Some(h)) => {
+                        (a, b, c2, d2, e, g, h)
+                    }
                     _ => break,
                 };
                 let to = if rel { (c.x + x, c.y + y) } else { (x, y) };
@@ -307,7 +373,9 @@ fn cubic(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)) -> Vec<
         .map(|i| {
             let t = i as f32 / N as f32;
             let u = 1.0 - t;
-            let b = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+            let b = |a: f32, b: f32, c: f32, d: f32| {
+                u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+            };
             (b(p0.0, p1.0, p2.0, p3.0), b(p0.1, p1.1, p2.1, p3.1))
         })
         .collect()
@@ -368,28 +436,93 @@ fn stroke_paint(color: Color) -> Paint<'static> {
 }
 
 fn stroke_of(width: f32) -> tiny_skia::Stroke {
-    tiny_skia::Stroke { width, miter_limit: 4.0, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, dash: None }
+    tiny_skia::Stroke {
+        width,
+        miter_limit: 4.0,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        dash: None,
+    }
 }
 
 fn stroke_px(px: &mut Pixmap, path: &tiny_skia::Path, color: Color, width: f32) {
-    px.stroke_path(path, &stroke_paint(color), &stroke_of(width), tiny_skia::Transform::identity(), None);
+    px.stroke_path(
+        path,
+        &stroke_paint(color),
+        &stroke_of(width),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+thread_local! {
+    /// Icon coverage masks by (icon identity, size, stroke width, ppp):
+    /// stroking paths with tiny-skia every frame is slow; tinting a cached
+    /// mask is not. Colour is applied at composite time, so animation
+    /// colour changes stay free.
+    static ICON_MASKS: std::cell::RefCell<std::collections::HashMap<(usize, u32, u32, u32), std::rc::Rc<crate::draw::Mask>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn icon_mask(icon: Icon, rect: Rect, width: f32, ppp: f32) -> std::rc::Rc<crate::draw::Mask> {
+    let id = icon.paths.as_ptr() as usize
+        ^ (icon.circles.as_ptr() as usize) << 1
+        ^ (icon.dim.as_ptr() as usize) << 2;
+    let key = (id, rect.w.to_bits(), width.to_bits(), ppp.to_bits());
+    if let Some(m) = ICON_MASKS.with(|c| c.borrow().get(&key).cloned()) {
+        return m;
+    }
+    let w = (rect.w * ppp).ceil().max(1.0) as u32;
+    let h = (rect.h * ppp).ceil().max(1.0) as u32;
+    let mut cov = vec![0u8; (w * h) as usize];
+    if let Some(mut tmp) = Pixmap::new(w, h) {
+        draw_uncached(
+            &mut tmp,
+            icon,
+            Rect::new(0.0, 0.0, rect.w, rect.h),
+            Color::WHITE,
+            width,
+            ppp,
+        );
+        for (i, px4) in tmp.data().chunks_exact(4).enumerate() {
+            cov[i] = px4[3];
+        }
+    }
+    let m = std::rc::Rc::new(crate::draw::Mask {
+        w: w as usize,
+        h: h as usize,
+        cov,
+    });
+    ICON_MASKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 256 {
+            c.clear();
+        }
+        c.insert(key, m.clone());
+    });
+    m
 }
 
 /// Draw `icon` inside `rect` (points) at `ppp` with `color`; `width` is the
 /// stroke in the 24-unit space (1.7 per the design, 1.9 for the power icon).
 pub fn draw(px: &mut Pixmap, icon: Icon, rect: Rect, color: Color, width: f32, ppp: f32) {
+    let m = icon_mask(icon, rect, width, ppp);
+    crate::draw::blend_mask_solid(px, rect.x, rect.y, &m, ppp, color);
+}
+
+fn draw_uncached(px: &mut Pixmap, icon: Icon, rect: Rect, color: Color, width: f32, ppp: f32) {
     let s = rect.w / 24.0 * ppp;
     let (ox, oy) = (rect.x * ppp, rect.y * ppp);
     let mut pb = PathBuilder::new();
     for d in icon.paths {
-        for poly in flatten(d) {
-            polyline_path(&mut pb, &poly, s, ox, oy);
+        for poly in flatten(d).iter() {
+            polyline_path(&mut pb, poly, s, ox, oy);
         }
     }
     for (d, op) in icon.dim {
-        for poly in flatten(d) {
+        for poly in flatten(d).iter() {
             let mut sub = PathBuilder::new();
-            polyline_path(&mut sub, &poly, s, ox, oy);
+            polyline_path(&mut sub, poly, s, ox, oy);
             if let Some(p) = sub.finish() {
                 stroke_px(px, &p, crate::theme::alpha(color, *op), width * s);
             }
@@ -399,7 +532,8 @@ pub fn draw(px: &mut Pixmap, icon: Icon, rect: Rect, color: Color, width: f32, p
         stroke_px(px, &p, color, width * s);
     }
     for (cx, cy, r, op) in icon.circles {
-        let path = tiny_skia::PathBuilder::from_circle(ox + cx * s, oy + cy * s, r * s).expect("icon circle");
+        let path = tiny_skia::PathBuilder::from_circle(ox + cx * s, oy + cy * s, r * s)
+            .expect("icon circle");
         stroke_px(px, &path, crate::theme::alpha(color, *op), width * s);
     }
 }
@@ -409,8 +543,8 @@ pub fn draw_path(px: &mut Pixmap, d: &str, rect: Rect, color: Color, width: f32,
     let s = rect.w / 24.0 * ppp;
     let (ox, oy) = (rect.x * ppp, rect.y * ppp);
     let mut pb = PathBuilder::new();
-    for poly in flatten(d) {
-        polyline_path(&mut pb, &poly, s, ox, oy);
+    for poly in flatten(d).iter() {
+        polyline_path(&mut pb, poly, s, ox, oy);
     }
     if let Some(p) = pb.finish() {
         stroke_px(px, &p, color, width * s);
@@ -423,7 +557,7 @@ mod tests {
 
     fn bbox(d: &str) -> (f32, f32, f32, f32) {
         let mut m = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for poly in flatten(d) {
+        for poly in flatten(d).iter() {
             for p in poly {
                 m.0 = m.0.min(p.0);
                 m.1 = m.1.min(p.1);
@@ -443,20 +577,32 @@ mod tests {
     #[test]
     fn power_arc_spans_the_ring() {
         let b = bbox("M6.3 6.5a8 8 0 1 0 11.4 0");
-        assert!(b.3 > 19.5 && b.3 < 20.5 && (b.0 - 4.0).abs() < 0.1 && (b.2 - 20.0).abs() < 0.1, "{b:?}");
+        assert!(
+            b.3 > 19.5 && b.3 < 20.5 && (b.0 - 4.0).abs() < 0.1 && (b.2 - 20.0).abs() < 0.1,
+            "{b:?}"
+        );
     }
 
     #[test]
     fn smooth_curve_peaks_at_three_quarters() {
         // c2.4-1.4 … rises 1.4 → peak at 20.5 − 1.4 × 0.75 = 19.45; `s` mirrors to 21.55.
         let b = bbox("M4 20.5c2.4-1.4 4.8-1.4 7.2 0s4.8 1.4 7.2 0");
-        assert!((b.1 - 19.45).abs() < 0.02 && (b.3 - 21.55).abs() < 0.02, "{b:?}");
+        assert!(
+            (b.1 - 19.45).abs() < 0.02 && (b.3 - 21.55).abs() < 0.02,
+            "{b:?}"
+        );
     }
 
     #[test]
     fn valley_moon_is_a_full_circle() {
         let b = bbox("M19.7 5.4a1.9 1.9 0 1 1-3.8 0a1.9 1.9 0 1 1 3.8 0");
-        assert!((b.0 - 15.9).abs() < 0.05 && (b.2 - 19.7).abs() < 0.05, "{b:?}");
-        assert!((b.1 - 3.5).abs() < 0.05 && (b.3 - 7.3).abs() < 0.05, "{b:?}");
+        assert!(
+            (b.0 - 15.9).abs() < 0.05 && (b.2 - 19.7).abs() < 0.05,
+            "{b:?}"
+        );
+        assert!(
+            (b.1 - 3.5).abs() < 0.05 && (b.3 - 7.3).abs() < 0.05,
+            "{b:?}"
+        );
     }
 }

@@ -193,3 +193,13 @@ debug 版每帧约 600 ms，没法用，只能 release 跑。
 - 图形验证码（登录 409）—— 识别到会报错，但没法输入验证码。
 - 智慧洗写入格式。
 - `runtime/`（连接层）整体——见上，一次没连过真机。
+
+---
+
+## 2026-12-24 Muse 接手后状态
+
+- 界面绘制已补齐：顶栏、信息卡、7 模式、电源、预约弹窗、时间选择器、设置、登录、toast。离屏截图：`HEATER_DEMO=<heating|keep|standby|off|reserve|reserve-sheet|time|settings|login|offline|toast> HEATER_SHOT=<png> cargo run --release -p heater-desktop --features screenshot`（不建窗口，Linux 可跑；`HEATER_BENCH=600` 测单帧耗时）。
+- 预约槽存本机（`desktop/src/persist.rs`，Windows `%APPDATA%\heater-remote\slots.txt`）：弹窗显示本机值，确认时三步下发（全关→写全部时间→开掩码），切模式不再乱。仅当预约模式运行中（寄存器可读）才采纳设备上报值。
+- 性能（Linux release，600 帧均值）：加热 3.8ms/帧、预约弹窗 5.0ms、登录 1.2ms；静止零重画。手段：背景 sRGB 合成+缓存表、圆环单 path 渐变描边、形状/图标/字形覆盖掩码缓存。
+- 字体子集补了「峰有没绑」等缺字（`assets/subset.py` 支持 `NOTO_SANS_SC` 环境变量指定源字体）。
+- 仍未真机验证：runtime 连接层、预约三步下发顺序、窗口拖动/DPI（需 Windows 实机）。

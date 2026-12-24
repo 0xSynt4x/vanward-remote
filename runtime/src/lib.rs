@@ -111,11 +111,16 @@ impl std::fmt::Debug for Handle {
 #[derive(Debug)]
 enum Msg {
     Login { mobile: String, password: String },
-    /// Connect using a stored session (auto-login on launch).
-    Session(Session),
     Action { id: u64, action: Action },
     Logout,
     Shutdown,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.tx.send(Msg::Shutdown);
+    }
 }
 
 impl Handle {
@@ -141,7 +146,13 @@ impl Handle {
         if started.is_err() {
             alive.store(false, Ordering::Release);
         }
-        Handle { shared, tx, rx: ev_rx, next_id: Arc::new(Mutex::new(1)), alive }
+        Handle {
+            shared,
+            tx,
+            rx: ev_rx,
+            next_id: Arc::new(Mutex::new(1)),
+            alive,
+        }
     }
 
     /// A handle that never talks to the cloud: for screenshots and UI
@@ -152,10 +163,20 @@ impl Handle {
         // Nothing is ever sent on `ev_tx`, so `poll()` just drains empty.
         drop(ev_tx);
         let shared = Arc::new(Mutex::new(Shared {
-            snap: Snapshot { conn: Conn::Connected, device, state: Some(state) },
+            snap: Snapshot {
+                conn: Conn::Connected,
+                device,
+                state: Some(state),
+            },
             inflight: None,
         }));
-        Handle { shared, tx, rx: ev_rx, next_id: Arc::new(Mutex::new(1)), alive: Arc::new(AtomicBool::new(true)) }
+        Handle {
+            shared,
+            tx,
+            rx: ev_rx,
+            next_id: Arc::new(Mutex::new(1)),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// Non-blocking: the current view. Call every frame.
@@ -179,9 +200,10 @@ impl Handle {
 
     /// Log in with phone + password. Result arrives as [`Event::LoggedIn`].
     pub fn login(&self, mobile: &str, password: &str) {
-        let _ = self
-            .tx
-            .send(Msg::Login { mobile: mobile.trim().to_string(), password: password.to_string() });
+        let _ = self.tx.send(Msg::Login {
+            mobile: mobile.trim().to_string(),
+            password: password.to_string(),
+        });
     }
 
     /// Log out: drops the session, forgets the stored credential, closes the socket.
@@ -205,20 +227,22 @@ impl Handle {
     }
 
     /// Apply a whole reservation setup: which slots are on, their times and
-    /// temperatures. One command, sent as the design requires.
+    /// temperatures. The local copy is the source of truth (the device
+    /// registers are recycled as a clock outside appointment mode), so this
+    /// always re-sends every slot time, in an order the firmware accepts:
     ///
-    /// `current_mask` is which slots the heater has switched on *right now*;
-    /// times are only written for slots that are off (the device refuses a
-    /// time change while a slot is on).
-    pub fn act_schedule(&self, slots: &[(TimeOfDay, u32, bool); 3], current_mask: u32) {
+    /// 1. appointment mode with every slot off (times are only writable
+    ///    while a slot is off),
+    /// 2. all three slot times,
+    /// 3. appointment mode with the wanted mask — or back to 普通 when
+    ///    nothing is enabled.
+    ///
+    /// The device has one temperature for the whole appointment mode: the
+    /// first enabled slot's.
+    pub fn act_schedule(&self, slots: &[(TimeOfDay, u32, bool); 3]) {
         let mut mask = 0u32;
-        let mut times = Vec::new();
         let mut temp: Option<u32> = None;
-        for (k, (time, t, on)) in slots.iter().enumerate() {
-            // Time is writable only while the slot is off on the device.
-            if current_mask & (1 << k) == 0 {
-                times.push((k as u8, *time));
-            }
+        for (k, (_, t, on)) in slots.iter().enumerate() {
             if *on {
                 mask |= 1 << k;
                 if temp.is_none() {
@@ -226,11 +250,31 @@ impl Handle {
                 }
             }
         }
-        // The device has one temperature for the whole appointment mode: the
-        // first enabled slot's. With nothing enabled we still send something
-        // sane so the register keeps its last value.
+        if mask == 0 {
+            self.send(Action::SwitchMode { code: 1, temp: 42 });
+            return;
+        }
         let temp = temp.unwrap_or(42);
-        self.send(Action::Appointment { mask, temp, times });
+        let times: Vec<(u8, TimeOfDay)> = slots
+            .iter()
+            .enumerate()
+            .map(|(k, (t, _, _))| (k as u8, *t))
+            .collect();
+        self.send(Action::Appointment {
+            mask: 0,
+            temp,
+            times: Vec::new(),
+        });
+        self.send(Action::Appointment {
+            mask: 0,
+            temp,
+            times,
+        });
+        self.send(Action::Appointment {
+            mask,
+            temp,
+            times: Vec::new(),
+        });
     }
 
     fn send(&self, action: Action) {
@@ -251,6 +295,11 @@ impl Handle {
     /// Show no state at all (demo only) — e.g. the login page.
     pub fn demo_clear(&self) {
         self.shared.lock().unwrap().snap.state = None;
+    }
+
+    /// Override the connection indicator (demo only).
+    pub fn demo_set_conn(&self, conn: Conn) {
+        self.shared.lock().unwrap().snap.conn = conn;
     }
 }
 
@@ -346,7 +395,11 @@ impl Worker {
                         if let Err(e) = heater_core::store::save(&s) {
                             log::warn!("cannot persist session: {e}");
                         }
-                        let info = DeviceInfo { name: d.name.clone(), model: d.model.clone(), online: d.online };
+                        let info = DeviceInfo {
+                            name: d.name.clone(),
+                            model: d.model.clone(),
+                            online: d.online,
+                        };
                         self.session = Some(s);
                         self.device = Some(d);
                         self.publish_device(info.clone());
@@ -358,7 +411,6 @@ impl Worker {
                     }
                 }
             }
-            Msg::Session(s) => self.session = Some(s),
             Msg::Action { id, action } => {
                 if self.send_action(id, &action) {
                     self.optimistic = Some((id, action, Instant::now()));
@@ -372,7 +424,9 @@ impl Worker {
     fn pick_device(&self, s: &Session) -> heater_core::Result<Device> {
         let mut list = self.cloud.devices(s)?;
         list.retain(|d| d.online || d.model.starts_with("E60"));
-        list.into_iter().next().ok_or_else(|| heater_core::Error::protocol("账号下没有绑定设备"))
+        list.into_iter()
+            .next()
+            .ok_or_else(|| heater_core::Error::protocol("账号下没有绑定设备"))
     }
 
     fn publish_device(&self, info: DeviceInfo) {
@@ -386,9 +440,15 @@ impl Worker {
 
     /// Send a control command over HTTP. Returns true if the cloud took it.
     fn send_action(&mut self, id: u64, action: &Action) -> bool {
-        let Some(session) = self.session.as_ref() else { return false };
-        let Some(device) = self.device.as_ref() else { return false };
-        let r = self.cloud.send_command(session, &device.id, &action.command());
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let Some(device) = self.device.as_ref() else {
+            return false;
+        };
+        let r = self
+            .cloud
+            .send_command(session, &device.id, &action.command());
         match r {
             Ok(()) => {
                 self.shared.lock().unwrap().inflight = Some(id);
@@ -400,7 +460,10 @@ impl Worker {
             }
             Err(e) => {
                 self.shared.lock().unwrap().inflight = None;
-                let _ = self.events.send(Event::Done { ok: false, message: friendly(e) });
+                let _ = self.events.send(Event::Done {
+                    ok: false,
+                    message: friendly(e),
+                });
                 false
             }
         }
@@ -433,15 +496,29 @@ impl Worker {
             }
         };
         let mut link = match self.device.take() {
-            Some(d) => Link { sock, device: d, last_rx: Instant::now(), last_hb: Instant::now() },
+            Some(d) => Link {
+                sock,
+                device: d,
+                last_rx: Instant::now(),
+                last_hb: Instant::now(),
+            },
             None => {
                 // No device yet (e.g. the session was restored from storage):
                 // fetch the list before the socket so we know what to ask.
                 match self.pick_device(&session) {
                     Ok(d) => {
-                        let info = DeviceInfo { name: d.name.clone(), model: d.model.clone(), online: d.online };
+                        let info = DeviceInfo {
+                            name: d.name.clone(),
+                            model: d.model.clone(),
+                            online: d.online,
+                        };
                         self.publish_device(info);
-                        Link { sock, device: d, last_rx: Instant::now(), last_hb: Instant::now() }
+                        Link {
+                            sock,
+                            device: d,
+                            last_rx: Instant::now(),
+                            last_hb: Instant::now(),
+                        }
                     }
                     Err(e) => {
                         log::warn!("no device: {e}");
@@ -491,7 +568,9 @@ impl Worker {
                     self.on_frame(op, &text);
                 }
                 Ok(None) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => break,
             }
             if link.last_rx.elapsed() > READ_TIMEOUT {
@@ -509,7 +588,9 @@ impl Worker {
             Ok(v) => v,
             Err(_) => return,
         };
-        let Some(device) = self.device.clone() else { return };
+        let Some(device) = self.device.clone() else {
+            return;
+        };
         // op 0 = login reply (carries Devices[]), op 34 = status push (carries
         // Devices[] or a single Device), op 10 = heartbeat echo.
         if op == Op::Login.as_u8() || op == OP_STATUS_PUSH || op == OP_PART_UPDATE {
@@ -533,7 +614,10 @@ impl Worker {
                 if *aid == id && action_agrees(action, &state) {
                     self.shared.lock().unwrap().inflight = None;
                     self.optimistic = None;
-                    let _ = self.events.send(Event::Done { ok: true, message: String::new() });
+                    let _ = self.events.send(Event::Done {
+                        ok: true,
+                        message: String::new(),
+                    });
                 }
             }
         }
@@ -543,7 +627,9 @@ impl Worker {
     fn expire_action(&mut self) {
         let inflight = self.shared.lock().unwrap().inflight;
         let Some(id) = inflight else { return };
-        let Some((aid, _, at)) = self.optimistic.as_ref() else { return };
+        let Some((aid, _, at)) = self.optimistic.as_ref() else {
+            return;
+        };
         if *aid != id || at.elapsed() < CONFIRM_WINDOW {
             return;
         }
@@ -552,7 +638,10 @@ impl Worker {
         // tell the UI. The next report will paint the truth.
         self.shared.lock().unwrap().inflight = None;
         self.optimistic = None;
-        let _ = self.events.send(Event::Done { ok: false, message: "设备未响应".into() });
+        let _ = self.events.send(Event::Done {
+            ok: false,
+            message: "设备未响应".into(),
+        });
     }
 }
 
@@ -579,12 +668,23 @@ fn extract_states(v: &serde_json::Value, device_id: &str) -> Vec<HeaterState> {
         .cloned()
         .unwrap_or_default();
     for d in &arr {
-        let id = d.get("DeviceId").or_else(|| d.get("deviceId")).and_then(|x| x.as_str()).unwrap_or("");
+        let id = d
+            .get("DeviceId")
+            .or_else(|| d.get("deviceId"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
         if id != device_id {
             continue;
         }
-        if let Some(st) = d.get("Status").or_else(|| d.get("status")).and_then(|x| x.as_array()) {
-            let nums: Vec<u32> = st.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
+        if let Some(st) = d
+            .get("Status")
+            .or_else(|| d.get("status"))
+            .and_then(|x| x.as_array())
+        {
+            let nums: Vec<u32> = st
+                .iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                .collect();
             if !nums.is_empty() {
                 out.push(HeaterState::from_status(&nums));
             }
@@ -634,7 +734,10 @@ fn apply_optimistic(s: &HeaterState, action: &Action) -> HeaterState {
             }
         }
         Action::SetTemp { temp } => {
-            n.target_temp = (*temp).clamp(heater_core::protocol::TEMP_MIN, heater_core::protocol::TEMP_MAX);
+            n.target_temp = (*temp).clamp(
+                heater_core::protocol::TEMP_MIN,
+                heater_core::protocol::TEMP_MAX,
+            );
             n.power = true;
         }
         Action::SwitchMode { code, temp } => {
@@ -651,7 +754,10 @@ fn apply_optimistic(s: &HeaterState, action: &Action) -> HeaterState {
             n.mode_label = "预约中".to_string();
             n.appointment_active = true;
             n.book_mask = *mask & 0b111;
-            n.target_temp = (*temp).clamp(heater_core::protocol::TEMP_MIN, heater_core::protocol::TEMP_MAX);
+            n.target_temp = (*temp).clamp(
+                heater_core::protocol::TEMP_MIN,
+                heater_core::protocol::TEMP_MAX,
+            );
             for (k, t) in times {
                 if let Some(slot) = n.schedule.slots.get_mut(*k as usize) {
                     *slot = Some(*t);

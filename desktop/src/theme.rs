@@ -18,9 +18,11 @@ pub fn white(a: u8) -> Color {
 pub fn text_main() -> Color {
     c(0xEEF3F8)
 }
+#[allow(dead_code)] // design token, kept for parity with 设计说明
 pub fn text_sub() -> Color {
     c(0x93A3B5)
 }
+#[allow(dead_code)] // design token, kept for parity with 设计说明
 pub fn text_faint() -> Color {
     c(0x5D6D80)
 }
@@ -52,6 +54,7 @@ pub fn keep_lo() -> Color {
 pub fn danger() -> Color {
     c(0xE08A8A)
 }
+#[allow(dead_code)] // design token, kept for parity with 设计说明
 pub fn link() -> Color {
     c(0x8FD4EC)
 }
@@ -66,6 +69,7 @@ pub fn connecting() -> Color {
 
 pub const PANEL_W: f32 = 340.0;
 pub const PANEL_H: f32 = 500.0;
+#[allow(dead_code)] // design token, kept for parity with 设计说明
 pub const RADIUS_PANEL: f32 = 18.0;
 
 /// Ring box: 216×216, 2 px under the top bar.
@@ -165,6 +169,7 @@ impl ModeId {
     }
 
     /// Column index in the row.
+    #[allow(dead_code)] // design token, kept for parity with 设计说明
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
     }
@@ -199,16 +204,26 @@ pub fn temp_color(t: f32) -> Color {
 
 /// Scale a colour's alpha (stays straight alpha).
 pub fn alpha(color: Color, a: f32) -> Color {
-    Color::from_rgba(color.red(), color.green(), color.blue(), color.alpha() * a.clamp(0.0, 1.0))
-        .unwrap_or(Color::TRANSPARENT)
+    Color::from_rgba(
+        color.red(),
+        color.green(),
+        color.blue(),
+        color.alpha() * a.clamp(0.0, 1.0),
+    )
+    .unwrap_or(Color::TRANSPARENT)
 }
 
 /// Linear interpolation in sRGB space (what CSS transitions do).
 pub fn lerp(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     let f = |x: f32, y: f32| x + (y - x) * t;
-    Color::from_rgba(f(a.red(), b.red()), f(a.green(), b.green()), f(a.blue(), b.blue()), f(a.alpha(), b.alpha()))
-        .unwrap_or(a)
+    Color::from_rgba(
+        f(a.red(), b.red()),
+        f(a.green(), b.green()),
+        f(a.blue(), b.blue()),
+        f(a.alpha(), b.alpha()),
+    )
+    .unwrap_or(a)
 }
 
 /// Frame-rate independent exponential ease (≈ CSS `transition: .45s`).
@@ -248,8 +263,8 @@ mod tests {
 
     #[test]
     fn temp_color_midpoints_are_linear() {
-        // 35℃ is halfway 30→45: (111+168)/2=139.5→140, (205+216)/2=210.5→211, (205+178)/2=191.5→192
-        assert_eq!(temp_color(35.0), Color::from_rgba8(140, 211, 192, 255));
+        // 35℃ is 1/3 of the way 30→45: 111+57/3=130, 205+11/3≈209, 205-27/3=196
+        assert_eq!(temp_color(35.0), Color::from_rgba8(130, 209, 196, 255));
     }
 
     #[test]

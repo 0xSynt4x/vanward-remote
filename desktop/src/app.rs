@@ -53,7 +53,11 @@ pub fn runtime_for_env() -> (Handle, Option<&'static str>) {
         None => (Handle::spawn(), None),
         Some(d) => {
             let s = demo_state(d);
-            let info = heater_runtime::DeviceInfo { name: "E60-A7Pro-33".into(), model: "E60-A7Pro-33".into(), online: true };
+            let info = heater_runtime::DeviceInfo {
+                name: "E60-A7Pro-33".into(),
+                model: "E60-A7Pro-33".into(),
+                online: true,
+            };
             let h = Handle::demo(s, Some(info));
             (h, Some(Box::leak(d.to_string().into_boxed_str())))
         }
@@ -80,7 +84,7 @@ fn demo_state(d: &str) -> HeaterState {
             s[reg::POWER] = 0;
             s[reg::STATE] = 0;
         }
-        "reserve" | "time" => {
+        "reserve" | "time" | "reserve-sheet" => {
             s[reg::MODE] = heater_core::protocol::P_MODE_APPOINTMENT_ACTIVE;
             s[reg::BOOK_FLAG] = 1 | 16;
             s[reg::TARGET_TEMP] = 45;
@@ -94,6 +98,7 @@ fn demo_state(d: &str) -> HeaterState {
         "login" => {
             s[reg::POWER] = 0;
         }
+        "offline" | "toast" => {}
         _ => {}
     }
     HeaterState::from_status(&s)
@@ -106,7 +111,10 @@ pub struct App {
     pub sheet_t: f32,
     sheet_prev: Option<Sheet>,
     pub draft: Option<[Slot; 3]>,
-    pub slot_temps: [u32; 3],
+    /// Reservation slots as saved on this machine — the source of truth.
+    /// Device registers are only readable in appointment mode; outside it
+    /// the firmware recycles them as a clock (the vendor app's bug).
+    pub saved_slots: [Slot; 3],
     pub sw_anim: [f32; 3],
     pub wheel_h: f32,
     pub wheel_m: f32,
@@ -161,7 +169,7 @@ impl App {
             sheet_t: 0.0,
             sheet_prev: None,
             draft: None,
-            slot_temps: [45, 42, 40],
+            saved_slots: crate::persist::load_slots(),
             sw_anim: [0.0; 3],
             wheel_h: 7.0,
             wheel_m: 0.0,
@@ -201,6 +209,60 @@ impl App {
             a_mode_press: [0.0; 7],
             a_power_press: 0.0,
         }
+    }
+
+    /// Demo/screenshot setup: open the right view/sheet for `HEATER_DEMO`.
+    pub fn apply_demo(&mut self, demo: &str) {
+        self.device_name = "E60-A7Pro-33".into();
+        self.account = "138****8888".into();
+        match demo {
+            "login" => {
+                self.rt.demo_clear();
+                self.rt.demo_set_conn(Conn::Disconnected);
+                self.view = View::Login;
+                self.focus = Some(Hit::Phone);
+            }
+            "offline" => {
+                self.view = View::Main;
+                self.rt.demo_set_conn(Conn::Disconnected);
+            }
+            "reserve-sheet" | "time" => {
+                self.view = View::Main;
+                self.draft = Some(self.saved_slots);
+                self.sw_anim = self.saved_slots.map(|s| if s.on { 1.0 } else { 0.0 });
+                if demo == "time" {
+                    self.wheel_h = 19.0;
+                    self.wheel_m = 30.0;
+                    self.sheet = Some(Sheet::Time {
+                        slot: 1,
+                        pick: TimeOfDay {
+                            hour: 19,
+                            minute: 30,
+                        },
+                    });
+                } else {
+                    self.sheet = Some(Sheet::Reserve);
+                }
+                self.sheet_t = 1.0;
+                self.sheet_prev = self.sheet.clone();
+                self.a_dim = 1.0;
+            }
+            "settings" => {
+                self.view = View::Main;
+                self.sheet = Some(Sheet::Settings);
+                self.sheet_t = 1.0;
+                self.sheet_prev = self.sheet.clone();
+                self.a_dim = 1.0;
+            }
+            "toast" => {
+                self.view = View::Main;
+                self.toast("速热洗 · 42℃");
+            }
+            _ => {
+                self.view = View::Main;
+            }
+        }
+        self.needs_redraw = true;
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -248,7 +310,12 @@ impl App {
     pub fn heat(&self) -> Heat {
         match self.state() {
             Some(s) if !s.power => Heat::Off,
-            Some(s) => match s.status.get(heater_core::protocol::reg::STATE).copied().unwrap_or(0) {
+            Some(s) => match s
+                .status
+                .get(heater_core::protocol::reg::STATE)
+                .copied()
+                .unwrap_or(0)
+            {
                 16 => Heat::Keep,
                 1..=3 => Heat::Heating,
                 _ => Heat::Standby,
@@ -257,25 +324,26 @@ impl App {
         }
     }
 
-    pub fn time(&self) -> f32 {
-        self.t
-    }
-
     fn adjusting(&self) -> bool {
         self.t < self.adjusting_until
     }
 
+    /// Slots as the device reports them. Only meaningful while appointment
+    /// mode is active — outside it the registers hold the clock.
     pub fn reported_slots(&self) -> Option<[Slot; 3]> {
         let s = self.state()?;
+        if !s.appointment_active {
+            return None;
+        }
         Some(std::array::from_fn(|k| Slot {
-            time: s.schedule.slots[k].unwrap_or(TimeOfDay { hour: 7, minute: 0 }),
-            temp: self.slot_temps[k],
+            time: s.schedule.slots[k].unwrap_or(self.saved_slots[k].time),
+            temp: self.saved_slots[k].temp,
             on: s.book_mask & (1 << k) != 0,
         }))
     }
 
     pub fn next_slot(&self) -> Option<(TimeOfDay, u32)> {
-        let slots = self.draft.or(self.reported_slots())?;
+        let slots = self.draft.unwrap_or(self.saved_slots);
         slots
             .iter()
             .filter(|s| s.on)
@@ -285,13 +353,21 @@ impl App {
 
     /// Ring box in panel points.
     pub fn ring_rect(&self) -> Rect {
-        Rect::new((PANEL_W - theme::RING_BOX) / 2.0, theme::TOPBAR_H + 2.0, theme::RING_BOX, theme::RING_BOX)
+        Rect::new(
+            (PANEL_W - theme::RING_BOX) / 2.0,
+            theme::TOPBAR_H + 2.0,
+            theme::RING_BOX,
+            theme::RING_BOX,
+        )
     }
 
     // ---- Actions ------------------------------------------------------------
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some(Toast { text: text.into(), age: 0.0 });
+        self.toast = Some(Toast {
+            text: text.into(),
+            age: 0.0,
+        });
         self.needs_redraw = true;
     }
 
@@ -327,7 +403,18 @@ impl App {
 
     pub fn open_reserve(&mut self) {
         if self.state().map(|s| s.power).unwrap_or(false) {
-            self.draft = self.reported_slots();
+            // If appointment mode is already running, its registers are
+            // readable: adopt any change made from the phone app into the
+            // local copy. Otherwise show the local copy untouched — never
+            // the clock garbage the registers hold in other modes.
+            if let Some(reported) = self.reported_slots() {
+                if reported != self.saved_slots {
+                    self.saved_slots = reported;
+                    crate::persist::save_slots(&self.saved_slots);
+                }
+            }
+            self.draft = Some(self.saved_slots);
+            self.sw_anim = self.saved_slots.map(|s| if s.on { 1.0 } else { 0.0 });
             self.sheet = Some(Sheet::Reserve);
             self.needs_redraw = true;
         }
@@ -341,19 +428,36 @@ impl App {
         }
         self.wheel_h = d[k].time.hour as f32;
         self.wheel_m = d[k].time.minute as f32;
-        self.sheet = Some(Sheet::Time { slot: k, pick: d[k].time });
+        self.sheet = Some(Sheet::Time {
+            slot: k,
+            pick: d[k].time,
+        });
         self.needs_redraw = true;
     }
 
     pub fn confirm_reserve(&mut self) {
-        let Some(draft) = self.draft.take() else { return };
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
         self.sheet = None;
-        let mask_now = self.state().map(|s| s.book_mask).unwrap_or(0);
-        let slots: [(TimeOfDay, u32, bool); 3] = std::array::from_fn(|k| (draft[k].time, draft[k].temp, draft[k].on));
-        self.rt.act_schedule(&slots, mask_now);
-        self.slot_temps = draft.map(|s| s.temp);
-        let on: Vec<String> = draft.iter().filter(|s| s.on).map(|s| s.time.to_string()).collect();
-        self.toast(if on.is_empty() { "预约已全部关闭".into() } else { format!("预约模式 · {}", on.join(" / ")) });
+        // Save locally first, then re-send the whole setup: entering
+        // appointment mode always rewrites every slot time from the local
+        // copy, so switching modes can never scramble them.
+        self.saved_slots = draft;
+        crate::persist::save_slots(&self.saved_slots);
+        let slots: [(TimeOfDay, u32, bool); 3] =
+            std::array::from_fn(|k| (draft[k].time, draft[k].temp, draft[k].on));
+        self.rt.act_schedule(&slots);
+        let on: Vec<String> = draft
+            .iter()
+            .filter(|s| s.on)
+            .map(|s| s.time.to_string())
+            .collect();
+        self.toast(if on.is_empty() {
+            "预约已全部关闭".into()
+        } else {
+            format!("预约模式 · {}", on.join(" / "))
+        });
     }
 
     pub fn cancel_sheet(&mut self) {
@@ -366,7 +470,10 @@ impl App {
 
     pub fn submit_login(&mut self) {
         let phone = self.phone.trim().to_string();
-        if phone.len() != 11 || !phone.chars().all(|c| c.is_ascii_digit()) || !phone.starts_with('1') {
+        if phone.len() != 11
+            || !phone.chars().all(|c| c.is_ascii_digit())
+            || !phone.starts_with('1')
+        {
             self.login_err = "手机号格式不正确".into();
             self.needs_redraw = true;
             return;
@@ -428,6 +535,9 @@ impl App {
     /// window should not start dragging).
     pub fn pointer_down(&mut self, p: Pos) -> bool {
         self.cursor = Some(p);
+        if !matches!(hit::test(self, p), Some(Hit::Phone) | Some(Hit::Password)) {
+            self.focus = None;
+        }
         match hit::test(self, p) {
             None => false,
             Some(h) => {
@@ -501,7 +611,11 @@ impl App {
             Hit::SlotDec(k) | Hit::SlotInc(k) => {
                 if let Some(d) = self.draft.as_mut() {
                     if !d[k].on {
-                        let one = if matches!(h, Hit::SlotInc(_)) { 1u32 } else { u32::MAX };
+                        let one = if matches!(h, Hit::SlotInc(_)) {
+                            1u32
+                        } else {
+                            u32::MAX
+                        };
                         d[k].temp = d[k].temp.wrapping_add(one).clamp(35, 75);
                     }
                 }
@@ -514,7 +628,10 @@ impl App {
             }
             Hit::TimeOk => {
                 if let Some(Sheet::Time { slot, .. }) = self.sheet {
-                    let t = TimeOfDay { hour: self.wheel_h.round() as u8, minute: self.wheel_m.round() as u8 };
+                    let t = TimeOfDay {
+                        hour: self.wheel_h.round() as u8,
+                        minute: self.wheel_m.round() as u8,
+                    };
                     if let Some(d) = self.draft.as_mut() {
                         d[slot].time = t;
                     }
@@ -534,7 +651,8 @@ impl App {
     pub fn wheel(&mut self, dy: f32) -> bool {
         if let Some(Sheet::Time { .. }) = self.sheet {
             if let Some(p) = self.cursor {
-                if hit::test(self, p).map_or(false, |h| matches!(h, Hit::WheelHour | Hit::WheelMin)) {
+                if hit::test(self, p).map_or(false, |h| matches!(h, Hit::WheelHour | Hit::WheelMin))
+                {
                     let is_hour = hit::test(self, p) == Some(Hit::WheelHour);
                     let rows = dy / 38.0;
                     if is_hour {
@@ -548,7 +666,11 @@ impl App {
             }
             return false;
         }
-        if self.cursor.map_or(false, |p| hit::test(self, p) == Some(Hit::Ring)) && self.adjustable() {
+        if self
+            .cursor
+            .map_or(false, |p| hit::test(self, p) == Some(Hit::Ring))
+            && self.adjustable()
+        {
             let step = if dy > 0.0 { -1i32 } else { 1 };
             let t = self.target_temp() as i32 + step;
             self.set_target(t.clamp(35, 75) as u32);
@@ -566,7 +688,11 @@ impl App {
         let mut changed = false;
         if self.view == View::Login {
             if ev.logical_key == Key::Named(NamedKey::Tab) {
-                self.focus = Some(if self.focus == Some(Hit::Password) { Hit::Phone } else { Hit::Password });
+                self.focus = Some(if self.focus == Some(Hit::Password) {
+                    Hit::Phone
+                } else {
+                    Hit::Password
+                });
                 return true;
             }
             match &ev.logical_key {
@@ -574,7 +700,11 @@ impl App {
                 Key::Character(c) if c.chars().all(|ch| !ch.is_control()) => {
                     self.focus = Some(self.focus.unwrap_or(Hit::Phone));
                     let digits_only = self.focus != Some(Hit::Password);
-                    let field = if self.focus == Some(Hit::Password) { &mut self.password } else { &mut self.phone };
+                    let field = if self.focus == Some(Hit::Password) {
+                        &mut self.password
+                    } else {
+                        &mut self.phone
+                    };
                     for ch in c.chars() {
                         if digits_only && !ch.is_ascii_digit() {
                             continue;
@@ -584,7 +714,11 @@ impl App {
                     changed = true;
                 }
                 Key::Named(NamedKey::Backspace) => {
-                    let field = if self.focus == Some(Hit::Password) { &mut self.password } else { &mut self.phone };
+                    let field = if self.focus == Some(Hit::Password) {
+                        &mut self.password
+                    } else {
+                        &mut self.phone
+                    };
                     field.pop();
                     changed = true;
                 }
@@ -665,7 +799,12 @@ impl App {
         for ev in self.rt.poll() {
             self.on_event(ev);
         }
-        if self.view == View::Login && self.conn() != Conn::Disconnected && self.state().is_some() && self.logging_in == false && self.phone.is_empty() {
+        if self.view == View::Login
+            && self.conn() != Conn::Disconnected
+            && self.state().is_some()
+            && self.logging_in == false
+            && self.phone.is_empty()
+        {
             self.view = View::Main;
             if let Some(d) = self.rt.snapshot().device {
                 self.device_name = d.name;
@@ -680,10 +819,30 @@ impl App {
 
         let heat = self.heat();
         let (arc_lo, arc_hi, glow_b, glow_a) = match heat {
-            Heat::Heating => (theme::warm_lo(), theme::warm_hi(), Color::from_rgba8(232, 150, 90, 255), 0.20),
-            Heat::Keep => (theme::keep_lo(), theme::keep_hi(), Color::from_rgba8(110, 200, 180, 255), 0.16),
-            Heat::Standby => (theme::cool_lo(), theme::cool_hi(), Color::from_rgba8(111, 195, 223, 255), 0.14),
-            Heat::Off => (theme::cool_lo(), theme::cool_hi(), Color::from_rgba8(120, 135, 155, 255), 0.05),
+            Heat::Heating => (
+                theme::warm_lo(),
+                theme::warm_hi(),
+                Color::from_rgba8(232, 150, 90, 255),
+                0.20,
+            ),
+            Heat::Keep => (
+                theme::keep_lo(),
+                theme::keep_hi(),
+                Color::from_rgba8(110, 200, 180, 255),
+                0.16,
+            ),
+            Heat::Standby => (
+                theme::cool_lo(),
+                theme::cool_hi(),
+                Color::from_rgba8(111, 195, 223, 255),
+                0.14,
+            ),
+            Heat::Off => (
+                theme::cool_lo(),
+                theme::cool_hi(),
+                Color::from_rgba8(120, 135, 155, 255),
+                0.05,
+            ),
         };
         let power = heat != Heat::Off;
         let adjusting = self.adjusting();
@@ -718,20 +877,36 @@ impl App {
         busy |= ease_c(&mut self.a_glow_bottom, theme::alpha(glow_b, glow_a), dt);
 
         let shown = if adjusting { target } else { current };
-        let big_target = if power { theme::temp_color(shown as f32) } else { theme::text_disabled() };
+        let big_target = if power {
+            theme::temp_color(shown as f32)
+        } else {
+            theme::text_disabled()
+        };
         busy |= ease_c(&mut self.a_big, big_target, dt);
         busy |= ease(&mut self.a_big_num, shown as f32, dt * 2.5);
-        busy |= ease(&mut self.a_show_target, if adjusting { 1.0 } else { 0.0 }, dt * 2.0);
+        busy |= ease(
+            &mut self.a_show_target,
+            if adjusting { 1.0 } else { 0.0 },
+            dt * 2.0,
+        );
         busy |= ease(&mut self.a_halo, if adjusting { 0.35 } else { 0.0 }, dt);
         busy |= ease(&mut self.a_off, if power { 0.0 } else { 1.0 }, dt);
-        busy |= ease(&mut self.a_dim, if self.sheet.is_some() { 1.0 } else { 0.0 }, dt * 1.6);
+        busy |= ease(
+            &mut self.a_dim,
+            if self.sheet.is_some() { 1.0 } else { 0.0 },
+            dt * 1.6,
+        );
         busy |= ease(&mut self.a_thumb_hot, 0.0, dt * 3.0);
 
         if self.sheet != self.sheet_prev {
             self.sheet_t = 0.0;
             self.sheet_prev = self.sheet.clone();
         }
-        busy |= ease(&mut self.sheet_t, if self.sheet.is_some() { 1.0 } else { 0.0 }, dt * 4.0);
+        busy |= ease(
+            &mut self.sheet_t,
+            if self.sheet.is_some() { 1.0 } else { 0.0 },
+            dt * 4.0,
+        );
 
         let sel = self.current_mode();
         for (i, m) in ModeId::ALL.iter().enumerate() {
@@ -739,13 +914,33 @@ impl App {
             busy |= ease(&mut self.a_mode_sel[i], want, dt);
         }
         for i in 0..7 {
-            busy |= ease(&mut self.a_mode_press[i], if self.pressed == Some(Hit::Mode(i)) { 1.0 } else { 0.0 }, dt * 5.0);
+            busy |= ease(
+                &mut self.a_mode_press[i],
+                if self.pressed == Some(Hit::Mode(i)) {
+                    1.0
+                } else {
+                    0.0
+                },
+                dt * 5.0,
+            );
         }
-        busy |= ease(&mut self.a_power_press, if self.pressed == Some(Hit::Power) { 1.0 } else { 0.0 }, dt * 5.0);
+        busy |= ease(
+            &mut self.a_power_press,
+            if self.pressed == Some(Hit::Power) {
+                1.0
+            } else {
+                0.0
+            },
+            dt * 5.0,
+        );
 
         if let Some(d) = self.draft {
             for k in 0..3 {
-                busy |= ease(&mut self.sw_anim[k], if d[k].on { 1.0 } else { 0.0 }, dt * 2.2);
+                busy |= ease(
+                    &mut self.sw_anim[k],
+                    if d[k].on { 1.0 } else { 0.0 },
+                    dt * 2.2,
+                );
             }
         }
         if self.sheet.is_some() && self.wheel_drag.is_none() {
@@ -783,10 +978,26 @@ impl App {
     /// State line: `(icon, spaced label, colour)`.
     pub fn state_line(&self) -> (crate::icons::Icon, &'static str, Color) {
         match self.heat() {
-            Heat::Heating => (crate::icons::STATE_HEATING, "加 热 中", Color::from_rgba8(0xF0, 0xB1, 0x83, 255)),
-            Heat::Keep => (crate::icons::STATE_KEEP, "保 温 中", Color::from_rgba8(0x8F, 0xD8, 0xC6, 255)),
-            Heat::Standby => (crate::icons::STATE_STANDBY, "待 机", Color::from_rgba8(0x8F, 0xA4, 0xBA, 255)),
-            Heat::Off => (crate::icons::STATE_STANDBY, "已 关 机", Color::from_rgba8(0x8F, 0xA4, 0xBA, 255)),
+            Heat::Heating => (
+                crate::icons::STATE_HEATING,
+                "加 热 中",
+                Color::from_rgba8(0xF0, 0xB1, 0x83, 255),
+            ),
+            Heat::Keep => (
+                crate::icons::STATE_KEEP,
+                "保 温 中",
+                Color::from_rgba8(0x8F, 0xD8, 0xC6, 255),
+            ),
+            Heat::Standby => (
+                crate::icons::STATE_STANDBY,
+                "待 机",
+                Color::from_rgba8(0x8F, 0xA4, 0xBA, 255),
+            ),
+            Heat::Off => (
+                crate::icons::STATE_STANDBY,
+                "已 关 机",
+                Color::from_rgba8(0x8F, 0xA4, 0xBA, 255),
+            ),
         }
     }
 
@@ -794,22 +1005,34 @@ impl App {
     pub fn target_line(&self) -> Vec<(String, Color, bool)> {
         let sub = Color::from_rgba8(0x7E, 0x90, 0xA6, 255);
         let diff_col = Color::from_rgba8(0x71, 0x85, 0x9C, 255);
-        let Some(s) = self.state() else { return vec![("—".into(), sub, false)] };
+        let Some(s) = self.state() else {
+            return vec![("—".into(), sub, false)];
+        };
         if !s.power {
             return vec![("—".into(), sub, false)];
         }
         if self.current_mode() == Some(ModeId::Reserve) {
             return match self.next_slot() {
                 Some((t, temp)) => vec![
-                    (format!("{t} ·"), Color::from_rgba8(0xC4, 0xD4, 0xE4, 255), true),
+                    (
+                        format!("{t} ·"),
+                        Color::from_rgba8(0xC4, 0xD4, 0xE4, 255),
+                        true,
+                    ),
                     (format!("{temp}°"), theme::temp_color(temp as f32), true),
                 ],
                 None => vec![("预约".into(), sub, false)],
             };
         }
         let target = s.target_temp;
-        let fixed = self.current_mode().map(|m| !m.adjustable()).unwrap_or(false);
-        let mut out = vec![("目标".into(), sub, false), (format!("{target}°"), theme::temp_color(target as f32), true)];
+        let fixed = self
+            .current_mode()
+            .map(|m| !m.adjustable())
+            .unwrap_or(false);
+        let mut out = vec![
+            ("目标".into(), sub, false),
+            (format!("{target}°"), theme::temp_color(target as f32), true),
+        ];
         if fixed {
             out.push(("固定".into(), diff_col, false));
         } else {
@@ -834,7 +1057,7 @@ impl App {
     pub fn sheet_rect(&self) -> Option<Rect> {
         self.sheet.as_ref().map(|s| {
             let h = match s {
-                Sheet::Reserve => 172.0,
+                Sheet::Reserve => 220.0,
                 Sheet::Time { .. } => 272.0,
                 Sheet::Settings => 172.0,
             };
@@ -853,7 +1076,11 @@ pub fn ease_out_back(t: f32) -> f32 {
 fn mask_phone(p: &str) -> String {
     let s: Vec<char> = p.trim().chars().collect();
     if s.len() == 11 {
-        format!("{}****{}", s[..3].iter().collect::<String>(), s[7..].iter().collect::<String>())
+        format!(
+            "{}****{}",
+            s[..3].iter().collect::<String>(),
+            s[7..].iter().collect::<String>()
+        )
     } else {
         p.to_string()
     }
@@ -865,6 +1092,9 @@ impl App {
         let fw = PANEL_W - 68.0;
         let fx = (PANEL_W - fw) / 2.0;
         let fy = 64.0 + 58.0 + 16.0 + 20.0 + 6.0 + 12.0 + 30.0;
-        (Rect::new(fx, fy, fw, 46.0), Rect::new(fx, fy + 58.0, fw, 46.0))
+        (
+            Rect::new(fx, fy, fw, 46.0),
+            Rect::new(fx, fy + 58.0, fw, 46.0),
+        )
     }
 }

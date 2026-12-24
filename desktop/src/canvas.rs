@@ -19,16 +19,33 @@ pub fn fonts() -> &'static Fonts {
     })
 }
 
+thread_local! {
+    /// Reused frame pixmap: allocating 340×500×4 every frame is waste.
+    static PIXMAP: std::cell::RefCell<Option<Pixmap>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Paint the panel. Returns the pixel buffer (packed as softbuffer wants on
 /// Windows: `0x00RRGGBB`) and whether any animation is still running.
 pub fn render(app: &mut App, w: u32, h: u32, ppp: f32, dt: f32) -> (Vec<u32>, bool) {
     let animating = app.tick(dt);
-    let Some(mut px) = Pixmap::new(w, h) else {
-        return (vec![0; (w * h) as usize], false);
-    };
-    draw::panel(&mut px, app, ppp);
+    let out = PIXMAP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stale = slot
+            .as_ref()
+            .map_or(true, |p| p.width() != w || p.height() != h);
+        if stale {
+            *slot = Pixmap::new(w, h);
+        }
+        match slot.as_mut() {
+            Some(px) => {
+                draw::panel(px, app, ppp);
+                pack(px)
+            }
+            None => vec![0; (w * h) as usize],
+        }
+    });
     app.needs_redraw = false;
-    (pack(&px), animating)
+    (out, animating)
 }
 
 /// tiny-skia stores premultiplied RGBA bytes; softbuffer on Windows wants
@@ -50,7 +67,14 @@ pub fn save_png(buf: &[u32], w: u32, h: u32, path: &std::path::Path) {
     for p in buf {
         rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]);
     }
-    match image::save_buffer_with_format(path, &rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png) {
+    match image::save_buffer_with_format(
+        path,
+        &rgba,
+        w,
+        h,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    ) {
         Ok(()) => log::info!("screenshot saved to {}", path.display()),
         Err(e) => log::error!("screenshot: {e}"),
     }

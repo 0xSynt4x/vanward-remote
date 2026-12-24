@@ -14,7 +14,7 @@ const CJK_BYTES: &[u8] = include_bytes!("../../assets/cjk.ttf");
 const NUM_LIGHT_BYTES: &[u8] = include_bytes!("../../assets/num-light.ttf");
 const NUM_BYTES: &[u8] = include_bytes!("../../assets/num.ttf");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     /// Inter Light 300 — the big temperature number.
     NumLight,
@@ -45,7 +45,8 @@ impl Fonts {
     pub fn load() -> Result<Fonts, String> {
         Ok(Fonts {
             cjk: FontArc::try_from_slice(CJK_BYTES).map_err(|e| format!("cjk: {e}"))?,
-            num_light: FontArc::try_from_slice(NUM_LIGHT_BYTES).map_err(|e| format!("num-light: {e}"))?,
+            num_light: FontArc::try_from_slice(NUM_LIGHT_BYTES)
+                .map_err(|e| format!("num-light: {e}"))?,
             num: FontArc::try_from_slice(NUM_BYTES).map_err(|e| format!("num: {e}"))?,
         })
     }
@@ -73,11 +74,44 @@ pub struct Line {
     pub ink: Rect,
     /// Advance width of the whole line.
     pub advance: f32,
-    pub font_size: f32,
 }
 
-/// Shape `text` at `size` px. `primary` picks the Latin face.
-pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line {
+thread_local! {
+    /// Shaped lines by (text, size, family): the panel redraws the same
+    /// labels every animation frame, and shaping walks outline bounds.
+    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family), std::rc::Rc<Line>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Rasterised glyph coverage by (family, glyph, scale, sub-pixel offset).
+    static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<(Family, u16, u32, i32, i32), std::rc::Rc<GlyphBitmap>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+struct GlyphBitmap {
+    /// Offset of the bitmap's top-left from the integer pen position.
+    dx: i32,
+    dy: i32,
+    w: usize,
+    cov: Vec<u8>,
+}
+
+/// Shape `text` at `size` px. `primary` picks the Latin face. Cached.
+pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> std::rc::Rc<Line> {
+    let key = (text.to_string(), size.to_bits(), primary);
+    if let Some(l) = LINE_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return l;
+    }
+    let line = std::rc::Rc::new(shape_uncached(fonts, text, size, primary));
+    LINE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 512 {
+            c.clear();
+        }
+        c.insert(key, line.clone());
+    });
+    line
+}
+
+fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line {
     let scale = PxScale { x: size, y: size };
     let mut glyphs = Vec::new();
     let mut x = 0.0f32;
@@ -93,20 +127,36 @@ pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line {
                 x += sf.kern(*pid, id);
             }
         }
-        let g = ab_glyph::Glyph { id, scale, position: ab_glyph::point(x, 0.0) };
+        let g = ab_glyph::Glyph {
+            id,
+            scale,
+            position: ab_glyph::point(x, 0.0),
+        };
         if let Some(og) = sf.outline_glyph(g.clone()) {
             let b = og.px_bounds();
             ink = Some(match ink {
                 None => (b.min.x, b.min.y, b.max.x, b.max.y),
-                Some(i) => (i.0.min(b.min.x), i.1.min(b.min.y), i.2.max(b.max.x), i.3.max(b.max.y)),
+                Some(i) => (
+                    i.0.min(b.min.x),
+                    i.1.min(b.min.y),
+                    i.2.max(b.max.x),
+                    i.3.max(b.max.y),
+                ),
             });
         }
-        glyphs.push(Placed { font: fam, glyph: g });
+        glyphs.push(Placed {
+            font: fam,
+            glyph: g,
+        });
         x += sf.h_advance(id);
         prev = Some((fam, id));
     }
     let (l, t, r, b) = ink.unwrap_or((0.0, 0.0, 0.0, 0.0));
-    Line { glyphs, ink: Rect::new(l, t, r - l, b - t), advance: x, font_size: size }
+    Line {
+        glyphs,
+        ink: Rect::new(l, t, r - l, b - t),
+        advance: x,
+    }
 }
 
 pub enum Anchor {
@@ -117,7 +167,14 @@ pub enum Anchor {
 
 /// Draw `line` so that its **ink box** is horizontally anchored at `p.x`
 /// (Left/Center/Right of the ink) and vertically centred on `p.y`.
-pub fn draw_centered(px: &mut tiny_skia::Pixmap, line: &Line, p: Pos, anchor: Anchor, color: Color, ppp: f32) {
+pub fn draw_centered(
+    px: &mut tiny_skia::Pixmap,
+    line: &Line,
+    p: Pos,
+    anchor: Anchor,
+    color: Color,
+    ppp: f32,
+) {
     let w = line.ink.w;
     let ink_left = match anchor {
         Anchor::Left => p.x,
@@ -131,38 +188,102 @@ pub fn draw_centered(px: &mut tiny_skia::Pixmap, line: &Line, p: Pos, anchor: An
 }
 
 /// Draw at an explicit pen origin / baseline (points).
-pub fn draw(px: &mut tiny_skia::Pixmap, line: &Line, pen_x: f32, baseline_y: f32, color: Color, ppp: f32) {
+pub fn draw(
+    px: &mut tiny_skia::Pixmap,
+    line: &Line,
+    pen_x: f32,
+    baseline_y: f32,
+    color: Color,
+    ppp: f32,
+) {
     let fonts = crate::canvas::fonts();
     let a = color.alpha();
-    // tiny-skia stores premultiplied RGBA; a glyph is colour×coverage.
-    let (pr, pg, pb) = (color.red() * a, color.green() * a, color.blue() * a);
+    let (cr, cg, cb) = (
+        color.red() * 255.0,
+        color.green() * 255.0,
+        color.blue() * 255.0,
+    );
     let w = px.width() as i32;
     let h = px.height() as i32;
     let data = px.data_mut();
     for g in &line.glyphs {
-        let sf = fonts.get(g.font).as_scaled(g.glyph.scale);
-        let mut gl = g.glyph.clone();
-        gl.position.x = pen_x * ppp + g.glyph.position.x * ppp;
-        gl.position.y = baseline_y * ppp;
-        let Some(og) = sf.outline_glyph(gl) else { continue };
-        let b = og.px_bounds();
-        let bx = b.min.x.floor() as i32;
-        let by = b.min.y.floor() as i32;
-        og.draw(|gx, gy, cov| {
-            let cov = cov * a;
-            if cov <= 0.0 {
-                return;
+        let gx = pen_x * ppp + g.glyph.position.x * ppp;
+        let gy = baseline_y * ppp;
+        // Quantise the sub-pixel offset to 1/8 px for the coverage cache.
+        let ix = gx.floor() as i32;
+        let iy = gy.floor() as i32;
+        let qx = ((gx - ix as f32) * 8.0).round() as i32;
+        let qy = ((gy - iy as f32) * 8.0).round() as i32;
+        let scale = ab_glyph::PxScale {
+            x: g.glyph.scale.x * ppp,
+            y: g.glyph.scale.y * ppp,
+        };
+        let key = (g.font, g.glyph.id.0, scale.x.to_bits(), qx, qy);
+        let bmp = GLYPH_CACHE.with(|c| {
+            if let Some(b) = c.borrow().get(&key).cloned() {
+                return Some(b);
             }
-            let (x, y) = (bx + gx as i32, by + gy as i32);
-            if x < 0 || y < 0 || x >= w || y >= h {
-                return;
+            let sf = fonts.get(g.font).as_scaled(scale);
+            let gl = ab_glyph::Glyph {
+                id: g.glyph.id,
+                scale,
+                position: ab_glyph::point(qx as f32 / 8.0, qy as f32 / 8.0),
+            };
+            let og = sf.outline_glyph(gl)?;
+            let b = og.px_bounds();
+            let bw = (b.max.x - b.min.x).ceil().max(0.0) as usize;
+            let bh = (b.max.y - b.min.y).ceil().max(0.0) as usize;
+            let mut cov = vec![0u8; bw * bh];
+            og.draw(|x, y, c| {
+                if (x as usize) < bw && (y as usize) < bh {
+                    cov[y as usize * bw + x as usize] = (c * 255.0) as u8;
+                }
+            });
+            let bmp = std::rc::Rc::new(GlyphBitmap {
+                dx: b.min.x.floor() as i32,
+                dy: b.min.y.floor() as i32,
+                w: bw,
+                cov,
+            });
+            let mut c = c.borrow_mut();
+            if c.len() > 2048 {
+                c.clear();
             }
-            let i = (y as usize * w as usize + x as usize) * 4;
-            let inv = 1.0 - cov;
-            data[i] = (pr * cov * 255.0 + data[i] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-            data[i + 1] = (pg * cov * 255.0 + data[i + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-            data[i + 2] = (pb * cov * 255.0 + data[i + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-            data[i + 3] = (a * cov * 255.0 + data[i + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            c.insert(key, bmp.clone());
+            Some(bmp)
         });
+        let Some(bmp) = bmp else { continue };
+        if bmp.w == 0 {
+            continue;
+        }
+        let bh = bmp.cov.len() / bmp.w;
+        for row in 0..bh {
+            let y = iy + bmp.dy + row as i32;
+            if y < 0 || y >= h {
+                continue;
+            }
+            for col in 0..bmp.w {
+                let cov = bmp.cov[row * bmp.w + col] as f32 / 255.0 * a;
+                if cov <= 0.0 {
+                    continue;
+                }
+                let x = ix + bmp.dx + col as i32;
+                if x < 0 || x >= w {
+                    continue;
+                }
+                let i = (y as usize * w as usize + x as usize) * 4;
+                let inv = 1.0 - cov;
+                data[i] = (cr * cov + data[i] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                data[i + 1] = (cg * cov + data[i + 1] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data[i + 2] = (cb * cov + data[i + 2] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data[i + 3] = (a * cov * 255.0 + data[i + 3] as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 }
