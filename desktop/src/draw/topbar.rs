@@ -24,11 +24,11 @@ pub fn draw(px: &mut Pixmap, app: &App, ppp: f32) {
     text_at(
         px,
         app.conn().label(),
-        11.0,
+        12.5,
         Family::Cjk,
         Pos::new(30.0, cy),
         Anchor::Left,
-        theme::c(0x7E90A6),
+        theme::c(0x93A8BE),
         ppp,
     );
 
@@ -68,9 +68,9 @@ pub fn toast(px: &mut Pixmap, app: &App, ppp: f32) {
         return;
     }
     let fonts = crate::canvas::fonts();
-    let line = text::shape(fonts, msg, 12.0, Family::Cjk);
+    let line = text::shape(fonts, msg, 13.0, Family::Cjk);
     let w = line.advance + 32.0;
-    let h = 32.0;
+    let h = 34.0;
     let rise = (1.0 - a.clamp(0.0, 1.0)) * 8.0;
     let r = Rect::new(
         (theme::PANEL_W - w) / 2.0,

@@ -25,12 +25,11 @@ pub enum Family {
     Cjk,
 }
 
-/// The design specifies `"Microsoft YaHei UI"` for Chinese. Noto Sans SC's
-/// glyphs are ~5 % smaller for the same `font-size` (ink height 0.88–0.92 em
-/// vs YaHei's 0.93–0.97, measured with `assets/font_metrics.py`), which is
-/// what made every label look small next to the design. Scale CJK up so the
-/// *ink* matches instead of the nominal size.
-const CJK_SIZE_FACTOR: f32 = 1.1;
+/// The design's Chinese is 10–12 px, which reads too small on the real
+/// 340 px-wide panel (user feedback, twice). CJK is scaled up well past
+/// the design size for legibility; call-site sizes were raised too.
+/// Numerals keep their own factor — the user said digits are fine.
+const CJK_SIZE_FACTOR: f32 = 1.24;
 /// Inter's strokes are thinner than the design's Segoe UI at small sizes;
 /// scale the Latin/numeral face up too so it reads the same weight.
 const NUM_SIZE_FACTOR: f32 = 1.15;
@@ -89,7 +88,7 @@ pub struct Line {
 thread_local! {
     /// Shaped lines by (text, size, family): the panel redraws the same
     /// labels every animation frame, and shaping walks outline bounds.
-    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family), std::rc::Rc<Line>>> =
+    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family, u32), std::rc::Rc<Line>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Rasterised glyph coverage by (family, glyph, scale, sub-pixel offset).
     static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<(Family, u16, u32, i32, i32), std::rc::Rc<GlyphBitmap>>> =
@@ -106,11 +105,24 @@ struct GlyphBitmap {
 
 /// Shape `text` at `size` px. `primary` picks the Latin face. Cached.
 pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> std::rc::Rc<Line> {
-    let key = (text.to_string(), size.to_bits(), primary);
+    shape_x(fonts, text, size, primary, 1.0)
+}
+
+/// Like `shape`, but CJK glyphs are horizontally condensed by `x_factor`
+/// (advance and outline). For the 4-character mode label in a 43 px cell:
+/// full-width glyphs at a legible height cannot fit otherwise.
+pub fn shape_x(
+    fonts: &Fonts,
+    text: &str,
+    size: f32,
+    primary: Family,
+    x_factor: f32,
+) -> std::rc::Rc<Line> {
+    let key = (text.to_string(), size.to_bits(), primary, x_factor.to_bits());
     if let Some(l) = LINE_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return l;
     }
-    let line = std::rc::Rc::new(shape_uncached(fonts, text, size, primary));
+    let line = std::rc::Rc::new(shape_uncached(fonts, text, size, primary, x_factor));
     LINE_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() > 512 {
@@ -121,7 +133,7 @@ pub fn shape(fonts: &Fonts, text: &str, size: f32, primary: Family) -> std::rc::
     line
 }
 
-fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line {
+fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family, x_factor: f32) -> Line {
     let scale = PxScale { x: size, y: size };
     let mut glyphs = Vec::new();
     let mut x = 0.0f32;
@@ -135,7 +147,11 @@ fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line
             Family::Num => NUM_SIZE_FACTOR,
             Family::NumLight => 1.0,
         };
-        let glyph_scale = ab_glyph::PxScale { x: scale.x * factor, y: scale.y * factor };
+        let xf = if fam == Family::Cjk { x_factor } else { 1.0 };
+        let glyph_scale = ab_glyph::PxScale {
+            x: scale.x * factor * xf,
+            y: scale.y * factor,
+        };
         let sf = font.as_scaled(glyph_scale);
         let id = sf.glyph_id(c);
         if let Some((pf, pid)) = &prev {

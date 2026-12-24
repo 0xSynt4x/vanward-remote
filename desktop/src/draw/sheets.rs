@@ -61,7 +61,7 @@ fn reserve(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "确认",
-        14.0,
+        15.0,
         Family::Cjk,
         Pos::new(sheet.right() - 18.0, sheet.y + 29.0),
         Anchor::Right,
@@ -182,7 +182,7 @@ fn time_picker(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "预约时间",
-        13.0,
+        14.5,
         Family::Cjk,
         Pos::new(sheet.x + 18.0, sheet.y + 24.0),
         Anchor::Left,
@@ -234,7 +234,7 @@ fn time_picker(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "取消",
-        13.0,
+        14.5,
         Family::Cjk,
         cancel.center(),
         Anchor::Center,
@@ -253,7 +253,7 @@ fn time_picker(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "确定",
-        13.0,
+        14.5,
         Family::Cjk,
         ok.center(),
         Anchor::Center,
@@ -297,7 +297,7 @@ fn settings(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "设 备",
-        13.0,
+        14.5,
         Family::Cjk,
         Pos::new(sheet.x + 18.0, sheet.y + 24.0),
         Anchor::Left,
@@ -317,7 +317,7 @@ fn settings(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         &name,
-        13.0,
+        14.0,
         Family::Cjk,
         Pos::new(row.x + 44.0, row.y + 17.0),
         Anchor::Left,
@@ -337,7 +337,7 @@ fn settings(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         &sub,
-        11.0,
+        12.0,
         Family::Cjk,
         Pos::new(row.x + 44.0, row.y + 36.0),
         Anchor::Left,
@@ -363,7 +363,7 @@ fn settings(px: &mut Pixmap, app: &App, sheet: Rect, ppp: f32) {
     text_at(
         px,
         "退出登录",
-        13.0,
+        14.5,
         Family::Cjk,
         logout.center(),
         Anchor::Center,
@@ -406,7 +406,7 @@ pub fn login(px: &mut Pixmap, app: &App, ppp: f32) {
     text_at(
         px,
         "热水器遥控",
-        17.0,
+        18.5,
         Family::Cjk,
         Pos::new(170.0, 64.0 + 58.0 + 16.0 + 10.0),
         Anchor::Center,
@@ -416,7 +416,7 @@ pub fn login(px: &mut Pixmap, app: &App, ppp: f32) {
     text_at(
         px,
         "万和电热水器 · 远程控制",
-        11.0,
+        12.0,
         Family::Cjk,
         Pos::new(170.0, 64.0 + 58.0 + 16.0 + 20.0 + 12.0),
         Anchor::Center,
@@ -450,7 +450,7 @@ pub fn login(px: &mut Pixmap, app: &App, ppp: f32) {
         text_at(
             px,
             &app.login_err,
-            12.0,
+            13.0,
             Family::Cjk,
             Pos::new(170.0, pwd_r.bottom() + 16.0),
             Anchor::Center,
@@ -485,7 +485,7 @@ pub fn login(px: &mut Pixmap, app: &App, ppp: f32) {
     text_at(
         px,
         label,
-        14.0,
+        15.0,
         Family::Cjk,
         btn.center(),
         Anchor::Center,
@@ -541,7 +541,7 @@ fn field(
         text_at(
             px,
             placeholder,
-            14.0,
+            15.0,
             Family::Cjk,
             Pos::new(tx, r.center().y),
             Anchor::Left,

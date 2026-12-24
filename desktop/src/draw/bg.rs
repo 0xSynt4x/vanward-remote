@@ -294,7 +294,7 @@ pub fn ring_text(px: &mut Pixmap, app: &App, ppp: f32) {
     // CSS flex column, centred: state 16 + caption 15 + big 70 + rule 14 +
     // target 17 (+1px gaps) = 134; the big number's ink centre sits ~1px
     // below the ring centre.
-    let y_state = c.y - 59.0;
+    let y_state = c.y - 60.0;
     let y_cap = c.y - 40.0;
     let y_big = c.y + 1.0;
     let y_rule = c.y + 44.0;
@@ -302,7 +302,7 @@ pub fn ring_text(px: &mut Pixmap, app: &App, ppp: f32) {
 
     // State line: icon + spaced label, centred as one group.
     let (icon, label, color) = app.state_line();
-    let label_line = text::shape(fonts, label, 11.0, Family::Cjk);
+    let label_line = text::shape(fonts, label, 12.0, Family::Cjk);
     let gap = 5.0;
     let total = 13.0 + gap + label_line.advance;
     let x0 = cx - total / 2.0;
@@ -333,9 +333,9 @@ pub fn ring_text(px: &mut Pixmap, app: &App, ppp: f32) {
     let cap_col = if adjusting {
         Color::from_rgba8(0xF0, 0xB1, 0x83, 255)
     } else {
-        Color::from_rgba8(0x5D, 0x71, 0x89, 255)
+        Color::from_rgba8(0x7E, 0x90, 0xA6, 255)
     };
-    let cap_line = text::shape(fonts, cap, 10.0, Family::Cjk);
+    let cap_line = text::shape(fonts, cap, 11.5, Family::Cjk);
     text::draw_centered(
         px,
         &cap_line,
@@ -370,7 +370,7 @@ pub fn ring_text(px: &mut Pixmap, app: &App, ppp: f32) {
         app.a_big,
         ppp,
     );
-    let deg = text::shape(fonts, "℃", 22.0, Family::Cjk);
+    let deg = text::shape(fonts, "℃", 19.5, Family::Cjk);
     let ink_right = cx + big.ink.w / 2.0;
     text::draw_centered(
         px,
@@ -404,7 +404,7 @@ pub fn ring_text(px: &mut Pixmap, app: &App, ppp: f32) {
             let l = text::shape(
                 fonts,
                 s,
-                12.0,
+                13.0,
                 if *is_num { Family::Num } else { Family::Cjk },
             );
             (l, *col)

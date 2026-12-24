@@ -1,7 +1,7 @@
 //! The 7-mode row. Selected cell: gradient fill + border + soft shadow,
 //! tinted by the heating state. Press scales the cell to 0.94.
 
-use super::{off_fade, round_rect, round_rect_vgrad, text_at};
+use super::{off_fade, round_rect, round_rect_vgrad, text_at_x};
 use crate::app::{App, Heat};
 use crate::geo::{Pos, Rect};
 use crate::hit;
@@ -74,7 +74,7 @@ pub fn row(px: &mut Pixmap, app: &App, ppp: f32) {
             round_rect(px, r, theme::RADIUS_MODE, theme::white(13), None, ppp);
         }
 
-        let base = theme::c(0x8498AE);
+        let base = theme::c(0x93A8BE);
         let fg = theme::lerp(base, theme::c(0xDCEEF8), sel);
         let fg = if hovered && sel < 0.5 {
             theme::c(0xC4D4E4)
@@ -88,15 +88,16 @@ pub fn row(px: &mut Pixmap, app: &App, ppp: f32) {
             21.0 * scale,
         );
         icons::draw(px, icon_for(*m), icon_r, fg, 1.7, ppp);
-        text_at(
+        text_at_x(
             px,
             m.label(),
-            10.0,
+            11.5,
             Family::Cjk,
             Pos::new(r.center().x, r.bottom() - 11.0),
             Anchor::Center,
             fg,
             ppp,
+            0.82,
         );
         let _: Color = fg;
     }

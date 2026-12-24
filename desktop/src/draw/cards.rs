@@ -59,11 +59,11 @@ pub fn meters(px: &mut Pixmap, app: &App, ppp: f32) {
         text_at(
             px,
             label,
-            10.0,
+            12.0,
             Family::Cjk,
-            Pos::new(tx, r.y + 16.0),
+            Pos::new(tx, r.y + 15.5),
             Anchor::Left,
-            off_fade(theme::c(0x71859C), app.a_off),
+            off_fade(theme::c(0x8FA4BA), app.a_off),
             ppp,
         );
         text_at(
