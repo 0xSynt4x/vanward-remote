@@ -5,3 +5,6 @@ config/
 *.log
 # 万和官方 JS/H5，版权代码只留本地开发，不入库
 reference/
+
+# 本机多 AI 交接记录，不入库
+/HANDOFF.md

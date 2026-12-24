@@ -29,7 +29,7 @@
 ├─ assets/         内嵌字体子集（Noto Sans SC 500 + Inter，OFL）+ subset.py + check_cjk.py（+自测）
 ├─ .github/workflows/ci.yml  CI：漏字检查 + 零警告 check/clippy + 测试；打 tag 发 Release 附 exe
 ├─ design/         可交互设计稿 + 设计说明 + 图标集
-├─ docs/           protocol.md 逆向文档、screenshots/ 成品截图
+├─ docs/           protocol.md 逆向文档、设计需求.md（历史需求稿）、screenshots/ 成品截图
 └─ reference/      官方 app JS / H5 控制页（版权代码，不入库，.gitignore 排除；照 docs/protocol.md 自取）
 ```
 
