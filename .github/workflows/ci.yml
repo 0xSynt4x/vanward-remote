@@ -1,0 +1,87 @@
+name: ci
+
+# push / PR：漏字检查 + 零警告 check + clippy + 测试。
+# 手动触发：同上，外加打包 exe 进 Artifacts。
+# 打 tag（v0.3.0 这样）：同上，外加发 Release 附 exe 和校验和。
+"on":
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 漏字检查最快，放最前面；fonttools 让它顺带验字体文件本身
+      - name: Check CJK subset
+        shell: pwsh
+        run: |
+          pip install --quiet fonttools
+          python assets/check_cjk.py
+          python assets/check_cjk_selftest.py
+
+      - name: Check (zero warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --all-targets --features screenshot
+
+      - name: Clippy (zero warnings)
+        run: cargo clippy --all-targets --features screenshot -- -D warnings
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build exe
+        if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+        run: cargo build --release --bin heater-desktop
+
+      - name: Package
+        if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $version = "dev"
+          }
+          $name = "vanward-remote-$version.exe"
+          Copy-Item target/release/heater-desktop.exe $name
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "$name.sha256"
+          "EXE_NAME=$name" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+      - name: Upload artifact (manual runs)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanward-remote-exe
+          path: |
+            ${{ env.EXE_NAME }}
+            ${{ env.EXE_NAME }}.sha256
+
+      - name: Publish release (tag runs)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME $env:EXE_NAME "$env:EXE_NAME.sha256" `
+            --title "$env:GITHUB_REF_NAME" `
+            --generate-notes
