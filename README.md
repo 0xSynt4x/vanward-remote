@@ -2,7 +2,7 @@
 
 万和智能全屋家电 PC 遥控器 —— 纯 Rust、纯 CPU 渲染，不用打开手机 app。
 
-<p align="center"><img src="vanher.png" width="340" alt="vanward-remote 界面预览"></p>
+<p align="center"><img src="docs/screenshots/heating.png" width="340" alt="vanward-remote 界面预览"></p>
 
 > 状态：**已可用，真机验证**。已实现电热水器 E60-A7Pro-33（登录、状态、调温、7 模式、预约、开关机全部在真机上验证过）。
 > 协议层与设备无关，冰箱、洗衣机等其他万和家电可按下方方法适配，适配成功欢迎 PR。
@@ -49,7 +49,7 @@
 
 ## 设计稿
 
-[design/](design/) 下是可交互设计稿（浏览器打开 index.html）和设计说明、图标集。
+[design/](design/) 下是可交互设计稿（浏览器打开 index.html）和设计说明、图标集。成品截图在 [docs/screenshots/](docs/screenshots/)。
 
 ## 免责声明
 
