@@ -35,7 +35,7 @@
 <text x="170" y="178" font-size="70" font-weight="300" fill="rgb(175, 215, 175)" text-anchor="middle" font-family="'Segoe UI',sans-serif">46</text>
 <text x="213" y="140" font-size="21" fill="#8fa4ba">℃</text>
 <line x1="153" y1="196" x2="187" y2="196" stroke="#ffffff" stroke-opacity=".18"/>
-<text x="170" y="216" font-size="12" fill="#7e90a6" text-anchor="middle">目标 <tspan fill="rgb(205, 210, 162)" font-weight="600">50°</tspan><tspan fill="#71859c"> ↑4°</tspan></text>
+<path d="M196 209 l4 6 h-8 z" fill="#71859c"/><text x="170" y="216" font-size="12" fill="#7e90a6" text-anchor="middle">目标 <tspan fill="rgb(205, 210, 162)" font-weight="600">50°</tspan><tspan fill="#71859c"> 4°</tspan></text>
 <g>
 <rect x="18" y="268" width="147" height="58" rx="14" fill="#ffffff" fill-opacity=".04" stroke="#ffffff" stroke-opacity=".06"/>
 <g transform="translate(30,286) scale(0.8)" fill="none" stroke="#6fc3df" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5c3.2 4 5.5 7.1 5.5 10.2a5.5 5.5 0 1 1-11 0C6.5 10.6 8.8 7.5 12 3.5z"/><path d="M9.5 14.5a2.6 2.6 0 0 0 2.5 2.7"/></g>
