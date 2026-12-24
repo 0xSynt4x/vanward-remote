@@ -121,6 +121,20 @@ pub struct App {
     /// Dragging a wheel column: (pointer y at press, hour at press, minute at press).
     pub wheel_drag: Option<(f32, f32, f32)>,
     pub adjusting_until: f32,
+    /// Local temperature preview while dragging the ring / scrolling.
+    /// Shown instead of the device-reported target so a status push
+    /// mid-drag cannot yank the arc back; only sent to the heater once,
+    /// on release (drag) or after scrolling stops (wheel).
+    preview_target: Option<u32>,
+    /// Target when the preview began (or last value actually sent).
+    /// Releasing back at this value sends nothing.
+    preview_base: Option<u32>,
+    /// Wheel debounce deadline (app time) for sending the preview.
+    preview_deadline: Option<f32>,
+    /// Preview already sent; kept on screen until the device report
+    /// agrees (optimistic display) or the confirm window lapses.
+    preview_committed: bool,
+    preview_commit_t: f32,
     pub phone: String,
     pub password: String,
     pub login_err: String,
@@ -157,6 +171,11 @@ pub struct App {
     pub a_thumb_hot: f32,
     pub a_toast: f32,
     pub a_mode_press: [f32; 7],
+    pub a_mode_hover: [f32; 7],
+    /// Mode tooltip: which cell it belongs to (kept while fading out)
+    /// and its fade/rise progress.
+    pub tooltip_mode: Option<usize>,
+    pub a_tooltip: f32,
     pub a_power_press: f32,
 }
 
@@ -175,6 +194,11 @@ impl App {
             wheel_m: 0.0,
             wheel_drag: None,
             adjusting_until: 0.0,
+            preview_target: None,
+            preview_base: None,
+            preview_deadline: None,
+            preview_committed: false,
+            preview_commit_t: 0.0,
             phone: String::new(),
             password: String::new(),
             login_err: String::new(),
@@ -207,6 +231,9 @@ impl App {
             a_thumb_hot: 0.0,
             a_toast: 0.0,
             a_mode_press: [0.0; 7],
+            a_mode_hover: [0.0; 7],
+            tooltip_mode: None,
+            a_tooltip: 0.0,
             a_power_press: 0.0,
         }
     }
@@ -254,6 +281,22 @@ impl App {
                 self.sheet_prev = self.sheet.clone();
                 self.a_dim = 1.0;
             }
+            "dragging" => {
+                // Mid-drag preview: device still reports 50, ring shows 62.
+                self.view = View::Main;
+                self.preview_target = Some(62);
+                self.preview_base = Some(50);
+                self.adjusting_until = 999.0;
+                self.a_thumb_hot = 1.0;
+            }
+            "hover" | "hover-edge" => {
+                self.view = View::Main;
+                let i = if demo == "hover" { 1 } else { 6 };
+                self.hover = Some(Hit::Mode(i));
+                self.a_mode_hover[i] = 1.0;
+                self.tooltip_mode = Some(i);
+                self.a_tooltip = 1.0;
+            }
             "toast" => {
                 self.view = View::Main;
                 self.toast("速热洗 · 42℃");
@@ -300,7 +343,8 @@ impl App {
     }
 
     pub fn target_temp(&self) -> u32 {
-        self.state().map(|s| s.target_temp).unwrap_or(42)
+        self.preview_target
+            .unwrap_or_else(|| self.state().map(|s| s.target_temp).unwrap_or(42))
     }
 
     pub fn current_temp(&self) -> u32 {
@@ -371,17 +415,64 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Update the local preview only — never sends. Dragging used to call
+    /// `act_temp` on every pointer move (20° of drag = 20 commands, the
+    /// heater beeping at each); now the command goes out once, from
+    /// `commit_preview`, on release / after the wheel stops.
     pub fn set_target(&mut self, temp: u32) {
+        self.preview_temp(temp, None);
+    }
+
+    fn preview_temp(&mut self, temp: u32, send_at: Option<f32>) {
         if !self.adjustable() {
             return;
         }
-        let temp = temp.clamp(35, 75);
+        if self.preview_target.is_none() {
+            self.preview_base = Some(self.state().map(|s| s.target_temp).unwrap_or(42));
+        } else if self.preview_committed {
+            // A fresh adjustment after the last send: compare against the
+            // value the heater was last told, not the stale report.
+            self.preview_base = self.preview_target;
+            self.preview_committed = false;
+        }
+        self.preview_target = Some(temp.clamp(35, 75));
+        self.preview_deadline = send_at;
         self.adjusting_until = self.t + 1.5;
+        self.needs_redraw = true;
+    }
+
+    /// Send the previewed temperature, once. No-op if it is back where it
+    /// started. The preview stays on screen until the device report
+    /// agrees, so the arc does not flicker back while HTTP is in flight.
+    fn commit_preview(&mut self) {
+        let Some(temp) = self.preview_target else {
+            return;
+        };
+        if self.preview_committed {
+            return;
+        }
+        self.preview_deadline = None;
+        self.adjusting_until = self.t + 1.5;
+        if Some(temp) == self.preview_base {
+            self.clear_preview();
+            return;
+        }
         self.rt.act_temp(temp);
+        self.preview_committed = true;
+        self.preview_commit_t = self.t;
+        self.needs_redraw = true;
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview_target = None;
+        self.preview_base = None;
+        self.preview_deadline = None;
+        self.preview_committed = false;
         self.needs_redraw = true;
     }
 
     pub fn switch_mode(&mut self, m: ModeId) {
+        self.clear_preview();
         if m == ModeId::Reserve {
             self.open_reserve();
             return;
@@ -396,6 +487,7 @@ impl App {
     }
 
     pub fn toggle_power(&mut self) {
+        self.clear_preview();
         let on = !self.state().map(|s| s.power).unwrap_or(false);
         self.rt.act_power(on);
         self.toast(if on { "已开机" } else { "已关机" });
@@ -440,6 +532,7 @@ impl App {
             return;
         };
         self.sheet = None;
+        self.clear_preview();
         // Save locally first, then re-send the whole setup: entering
         // appointment mode always rewrites every slot time from the local
         // copy, so switching modes can never scramble them.
@@ -490,6 +583,7 @@ impl App {
     }
 
     pub fn logout(&mut self) {
+        self.clear_preview();
         self.sheet = None;
         self.rt.logout();
         self.view = View::Login;
@@ -564,6 +658,11 @@ impl App {
 
     pub fn pointer_up(&mut self, p: Pos) {
         let was = self.pressed.take();
+        if was == Some(Hit::Ring) {
+            // Drag over: one command with the final temperature.
+            self.drag_deg = None;
+            self.commit_preview();
+        }
         self.wheel_drag = None;
         let now = hit::test(self, p);
         // A click only fires if press and release land on the same widget.
@@ -673,7 +772,8 @@ impl App {
         {
             let step = if dy > 0.0 { -1i32 } else { 1 };
             let t = self.target_temp() as i32 + step;
-            self.set_target(t.clamp(35, 75) as u32);
+            // Preview only; tick sends once scrolling has stopped ~600 ms.
+            self.preview_temp(t.clamp(35, 75) as u32, Some(self.t + 0.6));
             self.a_thumb_hot = 1.0;
             return true;
         }
@@ -773,7 +873,12 @@ impl App {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Done { ok: false, message } => self.toast(message),
+            Event::Done { ok: false, message } => {
+                if self.preview_committed {
+                    self.clear_preview();
+                }
+                self.toast(message)
+            }
             Event::Done { ok: true, .. } => {}
             Event::State(_) | Event::Conn(_) => {}
             Event::LoggedIn(r) => {
@@ -798,6 +903,22 @@ impl App {
         self.t += dt;
         for ev in self.rt.poll() {
             self.on_event(ev);
+        }
+        if let Some(at) = self.preview_deadline {
+            if self.t >= at {
+                self.commit_preview();
+            }
+        }
+        if self.preview_committed {
+            let agreed = self
+                .state()
+                .map(|s| Some(s.target_temp) == self.preview_target)
+                .unwrap_or(false);
+            // Confirm window in runtime is 4 s; give it a little slack,
+            // then fall back to whatever the device reports.
+            if agreed || self.t - self.preview_commit_t > 4.5 {
+                self.clear_preview();
+            }
         }
         if self.view == View::Login
             && self.conn() != Conn::Disconnected
@@ -924,6 +1045,28 @@ impl App {
                 dt * 5.0,
             );
         }
+        let hover_mode = match self.hover {
+            Some(Hit::Mode(i)) if self.sheet.is_none() && self.view == View::Main => Some(i),
+            _ => None,
+        };
+        for i in 0..7 {
+            busy |= ease(
+                &mut self.a_mode_hover[i],
+                if hover_mode == Some(i) { 1.0 } else { 0.0 },
+                dt * 3.0,
+            );
+        }
+        if let Some(i) = hover_mode {
+            self.tooltip_mode = Some(i);
+        }
+        busy |= ease(
+            &mut self.a_tooltip,
+            if hover_mode.is_some() { 1.0 } else { 0.0 },
+            dt * 3.5,
+        );
+        if hover_mode.is_none() && self.a_tooltip <= 0.001 {
+            self.tooltip_mode = None;
+        }
         busy |= ease(
             &mut self.a_power_press,
             if self.pressed == Some(Hit::Power) {
@@ -966,6 +1109,7 @@ impl App {
         };
         busy |= ease_c(&mut self.a_conn, conn_col, dt);
 
+        busy |= self.adjusting() || self.preview_deadline.is_some();
         self.animating = busy;
         if busy {
             self.needs_redraw = true;
@@ -1024,7 +1168,7 @@ impl App {
                 None => vec![("预约".into(), sub, false)],
             };
         }
-        let target = s.target_temp;
+        let target = self.target_temp();
         let fixed = self
             .current_mode()
             .map(|m| !m.adjustable())
@@ -1047,6 +1191,27 @@ impl App {
             out.push((suffix, diff_col, false));
         }
         out
+    }
+
+    /// Hover tooltip for a mode cell: name + temperature. Adjustable
+    /// modes show the current target while selected (what you set by
+    /// dragging), otherwise the temperature entering the mode writes.
+    pub fn mode_tooltip(&self, i: usize) -> String {
+        let Some(m) = ModeId::ALL.get(i).copied() else {
+            return String::new();
+        };
+        if m == ModeId::Reserve {
+            return match self.next_slot() {
+                Some((t, temp)) => format!("预约 · {t} · {temp}℃"),
+                None => "预约".into(),
+            };
+        }
+        let temp = if m.adjustable() && self.current_mode() == Some(m) {
+            self.target_temp()
+        } else {
+            m.temp()
+        };
+        format!("{} · {temp}℃", m.label())
     }
 
     pub fn toast_text(&self) -> Option<(&str, f32)> {
@@ -1098,3 +1263,112 @@ impl App {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heater_core::Action;
+
+    fn test_app() -> App {
+        let mut app = App::new(Handle::demo(demo_state("heating"), None));
+        app.view = View::Main;
+        app
+    }
+
+    /// Point on the ring for `temp` (35℃ at 12 o'clock, clockwise).
+    fn ring_pos(app: &App, temp: f32) -> Pos {
+        let c = app.ring_rect().center();
+        let deg = (temp - 35.0) / 40.0 * 360.0;
+        let rad = deg.to_radians();
+        Pos::new(c.x + theme::RING_R * rad.sin(), c.y - theme::RING_R * rad.cos())
+    }
+
+    #[test]
+    fn drag_sends_once_on_release_with_final_temp() {
+        let mut app = test_app(); // device target 50
+        assert!(app.pointer_down(ring_pos(&app, 50.0)));
+        for t in [52.0, 55.0, 58.0, 61.0, 64.0, 67.0, 70.0] {
+            app.pointer_moved(ring_pos(&app, t));
+            assert!(
+                app.rt.demo_actions().is_empty(),
+                "drag must not send before release"
+            );
+        }
+        assert_eq!(app.target_temp(), 70, "preview follows the pointer");
+        app.pointer_up(ring_pos(&app, 70.0));
+        assert_eq!(
+            app.rt.demo_actions(),
+            vec![Action::SetTemp { temp: 70 }],
+            "exactly one command, with the final temperature"
+        );
+    }
+
+    #[test]
+    fn drag_back_to_start_sends_nothing() {
+        let mut app = test_app();
+        app.pointer_down(ring_pos(&app, 50.0));
+        app.pointer_moved(ring_pos(&app, 65.0));
+        app.pointer_moved(ring_pos(&app, 50.0));
+        app.pointer_up(ring_pos(&app, 50.0));
+        assert!(app.rt.demo_actions().is_empty());
+        assert_eq!(app.target_temp(), 50);
+    }
+
+    #[test]
+    fn device_push_during_drag_does_not_clobber_preview() {
+        let mut app = test_app();
+        app.pointer_down(ring_pos(&app, 50.0));
+        app.pointer_moved(ring_pos(&app, 65.0));
+        // Heater reports something else mid-drag.
+        let mut s = app.state().unwrap();
+        s.target_temp = 48;
+        app.rt.demo_set(s);
+        app.tick(0.016);
+        assert_eq!(app.target_temp(), 65, "preview survives the push");
+        assert!(app.rt.demo_actions().is_empty());
+        app.pointer_up(ring_pos(&app, 65.0));
+        assert_eq!(app.rt.demo_actions(), vec![Action::SetTemp { temp: 65 }]);
+    }
+
+    #[test]
+    fn wheel_sends_once_after_scrolling_stops() {
+        let mut app = test_app();
+        app.cursor = Some(ring_pos(&app, 50.0));
+        for _ in 0..5 {
+            assert!(app.wheel(-16.0)); // one notch up each
+            assert!(app.rt.demo_actions().is_empty());
+        }
+        assert_eq!(app.target_temp(), 55);
+        app.tick(0.5);
+        assert!(app.rt.demo_actions().is_empty(), "still within debounce");
+        app.tick(0.2);
+        assert_eq!(
+            app.rt.demo_actions(),
+            vec![Action::SetTemp { temp: 55 }],
+            "one command after ~600 ms idle"
+        );
+        app.tick(1.0);
+        assert_eq!(app.rt.demo_actions().len(), 1, "and not again");
+    }
+
+    #[test]
+    fn wheel_back_to_start_sends_nothing() {
+        let mut app = test_app();
+        app.cursor = Some(ring_pos(&app, 50.0));
+        app.wheel(-16.0);
+        app.wheel(16.0);
+        app.tick(1.0);
+        assert!(app.rt.demo_actions().is_empty());
+    }
+
+    #[test]
+    fn mode_tooltip_shows_name_and_temp() {
+        let app = test_app(); // 普通 selected, target 50
+        assert_eq!(app.mode_tooltip(0), "普通 · 50℃");
+        assert_eq!(app.mode_tooltip(1), "瀑布洗 · 80℃");
+        assert_eq!(app.mode_tooltip(2), "速热洗 · 42℃");
+        assert_eq!(app.mode_tooltip(4), "省电浴 · 45℃");
+        assert!(app.mode_tooltip(6).starts_with("预约"));
+    }
+}
+
