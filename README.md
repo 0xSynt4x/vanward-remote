@@ -49,7 +49,7 @@
 
 ## 设计稿
 
-[design/](design/) 下是可交互设计稿（浏览器打开 index.html）和设计说明、图标集。成品截图在 [docs/screenshots/](docs/screenshots/)。
+[docs/design/](docs/design/) 下是可交互设计稿（浏览器打开 index.html）和设计说明、图标集。成品截图在 [docs/screenshots/](docs/screenshots/)。
 
 ## 免责声明
 

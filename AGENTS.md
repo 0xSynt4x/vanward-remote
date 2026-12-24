@@ -6,7 +6,7 @@
 ## 当前状态（2026-12-24）
 
 - **已可用，真机验证**：登录、状态推送、调温、切模式、预约（3 槽 + 统一温度、一条指令下发）、开关机全部在 E60-A7Pro-33 真机上验证过。
-- 界面按 `design/` 设计稿实现：340×500 无边框、拖圆环调温（松手才下发一次）、7 模式纯图标 + 悬停提示、预约弹窗统一温度滑杆。
+- 界面按 `docs/design/` 设计稿实现：340×500 无边框、拖圆环调温（松手才下发一次）、7 模式纯图标 + 悬停提示、预约弹窗统一温度滑杆。
 - 已知限制：图形验证码（409）未做；多设备取第一个在线/E60 设备；智慧洗写入未通过没做；Win10 窗口直角。
 - 改 UI 先离屏截图自己看（`HEATER_DEMO=<state> HEATER_SHOT=<png> cargo run --release --features screenshot`），别描述不存在的东西。
 - 界面加新汉字必须同步 `assets/subset.py` 的 `CJK_TEXT` 并重跑子集化，否则显示豆腐块（「明天」漏过一次）。
@@ -28,8 +28,7 @@
 │  └─ …            hit 命中区 · text 字体排版 · icons SVG 描边 · theme 令牌 · persist 预约槽本机存储
 ├─ assets/         内嵌字体子集（Noto Sans SC 500 + Inter，OFL）+ subset.py + check_cjk.py（+自测）
 ├─ .github/workflows/ci.yml  CI：漏字检查 + 零警告 check/clippy + 测试；打 tag 发 Release 附 exe
-├─ design/         可交互设计稿 + 设计说明 + 图标集
-├─ docs/           protocol.md 逆向文档、设计需求.md（历史需求稿）、screenshots/ 成品截图
+├─ docs/           protocol.md 逆向文档、设计需求.md（历史需求稿）、design/ 设计稿、screenshots/ 成品截图
 └─ reference/      官方 app JS / H5 控制页（版权代码，不入库，.gitignore 排除；照 docs/protocol.md 自取）
 ```
 
