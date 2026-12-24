@@ -25,6 +25,13 @@ pub enum Family {
     Cjk,
 }
 
+/// The design specifies `"Microsoft YaHei UI"` for Chinese. Noto Sans SC's
+/// glyphs are ~5 % smaller for the same `font-size` (ink height 0.88–0.92 em
+/// vs YaHei's 0.93–0.97, measured with `assets/font_metrics.py`), which is
+/// what made every label look small next to the design. Scale CJK up so the
+/// *ink* matches instead of the nominal size.
+const CJK_SIZE_FACTOR: f32 = 1.05;
+
 impl Family {
     fn pick(c: char, primary: Family) -> Family {
         match primary {
@@ -120,7 +127,12 @@ fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line
     for c in text.chars() {
         let fam = Family::pick(c, primary);
         let font = fonts.get(fam);
-        let sf = font.as_scaled(scale);
+        let glyph_scale = if fam == Family::Cjk {
+            ab_glyph::PxScale { x: scale.x * CJK_SIZE_FACTOR, y: scale.y * CJK_SIZE_FACTOR }
+        } else {
+            scale
+        };
+        let sf = font.as_scaled(glyph_scale);
         let id = sf.glyph_id(c);
         if let Some((pf, pid)) = &prev {
             if *pf == fam {
@@ -129,7 +141,7 @@ fn shape_uncached(fonts: &Fonts, text: &str, size: f32, primary: Family) -> Line
         }
         let g = ab_glyph::Glyph {
             id,
-            scale,
+            scale: glyph_scale,
             position: ab_glyph::point(x, 0.0),
         };
         if let Some(og) = sf.outline_glyph(g.clone()) {
