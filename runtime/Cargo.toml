@@ -10,3 +10,6 @@ heater-core = { path = "../core" }
 log = "0.4"
 serde_json = "1"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }

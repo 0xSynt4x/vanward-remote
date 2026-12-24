@@ -777,6 +777,7 @@ name = "heater-runtime"
 version = "0.1.0"
 dependencies = [
  "heater-core",
+ "keyring",
  "log",
  "serde_json",
  "tungstenite",

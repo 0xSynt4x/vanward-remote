@@ -10,6 +10,14 @@
 //!   runs the connect / login / heartbeat loop. Control commands go over
 //!   HTTP from the same worker, serialised, so they never interleave.
 
+//! ## Logging
+//!
+//! Everything worth diagnosing goes to both the `log` crate and the
+//! user-facing diagnostic file (`%APPDATA%\heater-remote\log.txt`), via the
+//! [`dlog!`] macro. Never pass credentials to it; `diag::scrub` is only a
+//! safety net for error strings that embed a URL.
+
+pub mod diag;
 pub mod ws;
 
 pub use ws::{read_frame, write_frame};
@@ -20,6 +28,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Log to both sinks at once. `warn`-level, since it is for failures.
+macro_rules! dlog {
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        log::warn!("{msg}");
+        diag::log(&msg);
+    }};
+}
+
+/// Informational (connection milestones) — file only, plus `log` debug.
+macro_rules! dinfo {
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        log::info!("{msg}");
+        diag::log(&msg);
+    }};
+}
 
 /// Seconds the vendor app waits between TCP connect and the login frame.
 const LOGIN_DELAY: Duration = Duration::from_millis(800);
@@ -198,6 +224,11 @@ impl Handle {
         self.alive.load(Ordering::Acquire)
     }
 
+    /// Diagnostic: id of the action in flight, if any (probe / debug only).
+    pub fn inflight_debug(&self) -> Option<u64> {
+        self.shared.lock().unwrap().inflight
+    }
+
     /// Log in with phone + password. Result arrives as [`Event::LoggedIn`].
     pub fn login(&self, mobile: &str, password: &str) {
         let _ = self.tx.send(Msg::Login {
@@ -329,7 +360,7 @@ impl Worker {
         match heater_core::store::load() {
             Ok(Some(s)) => self.session = Some(s),
             Ok(None) => {}
-            Err(e) => log::warn!("stored session unreadable: {e}"),
+            Err(e) => dlog!("stored session unreadable: {e}"),
         }
         loop {
             if !self.alive.load(Ordering::Acquire) {
@@ -393,7 +424,7 @@ impl Worker {
                 match r {
                     Ok((s, d)) => {
                         if let Err(e) = heater_core::store::save(&s) {
-                            log::warn!("cannot persist session: {e}");
+                            dlog!("cannot persist session: {e}");
                         }
                         let info = DeviceInfo {
                             name: d.name.clone(),
@@ -413,7 +444,11 @@ impl Worker {
             }
             Msg::Action { id, action } => {
                 if self.send_action(id, &action) {
-                    self.optimistic = Some((id, action, Instant::now()));
+                    // `send_action` may have confirmed on the spot (value
+                    // unchanged); only track an action still in flight.
+                    if self.shared.lock().unwrap().inflight == Some(id) {
+                        self.optimistic = Some((id, action, Instant::now()));
+                    }
                 }
             }
         }
@@ -441,9 +476,11 @@ impl Worker {
     /// Send a control command over HTTP. Returns true if the cloud took it.
     fn send_action(&mut self, id: u64, action: &Action) -> bool {
         let Some(session) = self.session.as_ref() else {
+            dlog!("action {} dropped: not logged in", action.command().to_wire());
             return false;
         };
         let Some(device) = self.device.as_ref() else {
+            dlog!("action {} dropped: no device", action.command().to_wire());
             return false;
         };
         let r = self
@@ -451,14 +488,29 @@ impl Worker {
             .send_command(session, &device.id, &action.command());
         match r {
             Ok(()) => {
+                dinfo!("sent {} -> HTTP 200", action.command().to_wire());
                 self.shared.lock().unwrap().inflight = Some(id);
                 // Optimistic: paint what we asked for until the device agrees.
-                if let Some(s) = self.shared.lock().unwrap().snap.state.clone() {
-                    self.publish_state(&apply_optimistic(&s, action));
+                // (Clone first: a lock guard in an `if let` scrutinee lives
+                // to the end of the block, and `publish_state` locks again —
+                // a self-deadlock on this non-reentrant mutex.)
+                let current = self.shared.lock().unwrap().snap.state.clone();
+                if let Some(s) = current {
+                    // The device only pushes an update when something
+                    // actually changes. If the report already matches what
+                    // we sent, treat it as confirmed right away instead of
+                    // waiting 4 s for a push that will never come.
+                    if action_agrees(action, &s) {
+                        self.shared.lock().unwrap().inflight = None;
+                        let _ = self.events.send(Event::Done { ok: true, message: String::new() });
+                    } else {
+                        self.publish_state(&apply_optimistic(&s, action));
+                    }
                 }
                 true
             }
             Err(e) => {
+                dlog!("sent {} -> FAILED: {e}", action.command().to_wire());
                 self.shared.lock().unwrap().inflight = None;
                 let _ = self.events.send(Event::Done {
                     ok: false,
@@ -479,7 +531,7 @@ impl Worker {
         let session = match self.cloud.auto_login(session) {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("autoLogin failed: {e}");
+                dlog!("autoLogin failed: {e}");
                 self.set_conn(Conn::Disconnected);
                 std::thread::sleep(RETRY);
                 return;
@@ -489,12 +541,13 @@ impl Worker {
         let sock = match connect_with_timeout(&url) {
             Ok(x) => x,
             Err(e) => {
-                log::warn!("ws connect failed: {e}");
+                dlog!("ws connect failed: {e}");
                 self.set_conn(Conn::Disconnected);
                 std::thread::sleep(RETRY);
                 return;
             }
         };
+        dinfo!("ws connected ({})", diag::scrub(&url));
         let mut link = match self.device.take() {
             Some(d) => Link {
                 sock,
@@ -521,7 +574,7 @@ impl Worker {
                         }
                     }
                     Err(e) => {
-                        log::warn!("no device: {e}");
+                        dlog!("no device: {e}");
                         self.set_conn(Conn::Disconnected);
                         std::thread::sleep(RETRY);
                         return;
@@ -530,14 +583,17 @@ impl Worker {
             }
         };
         self.device = Some(link.device.clone());
+        dinfo!("device: {} ({}), online={}", link.device.name, link.device.model, link.device.online);
 
         // The vendor app waits a moment before the login frame.
         std::thread::sleep(LOGIN_DELAY);
         let login = serde_json::json!({ "Id": session.uuid, "Token": session.token });
         if write_frame(&mut link.sock, Op::Login.as_u8(), &login.to_string()).is_err() {
+            dlog!("ws login frame write failed");
             self.set_conn(Conn::Disconnected);
             return;
         }
+        dinfo!("ws login frame sent");
 
         loop {
             if !self.alive.load(Ordering::Acquire) {
@@ -567,14 +623,20 @@ impl Worker {
                     link.last_rx = Instant::now();
                     self.on_frame(op, &text);
                 }
-                Ok(None) => break,
+                // `read_frame` reports the 100 ms poll timeout as `Ok(None)`:
+                // nothing arrived this tick, go round again. (Treating it
+                // as EOF tore the socket down every tick.)
+                Ok(None) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(_) => break,
+                Err(e) => {
+                    dlog!("ws read error: {e}");
+                    break;
+                }
             }
             if link.last_rx.elapsed() > READ_TIMEOUT {
-                log::warn!("socket silent for {READ_TIMEOUT:?}, reconnecting");
+                dlog!("socket silent for {READ_TIMEOUT:?}, reconnecting");
                 break;
             }
         }
@@ -586,9 +648,13 @@ impl Worker {
     fn on_frame(&mut self, op: u8, text: &str) {
         let v: serde_json::Value = match serde_json::from_str(text) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(e) => {
+                dlog!("ws frame op {op}: not JSON ({e}): {}", diag::scrub(text));
+                return;
+            }
         };
         let Some(device) = self.device.clone() else {
+            dlog!("ws frame op {op} before a device was picked");
             return;
         };
         // op 0 = login reply (carries Devices[]), op 34 = status push (carries
@@ -596,12 +662,23 @@ impl Worker {
         if op == Op::Login.as_u8() || op == OP_STATUS_PUSH || op == OP_PART_UPDATE {
             let states = extract_states(&v, &device.id);
             if !states.is_empty() {
+                if self.shared.lock().unwrap().snap.conn != Conn::Connected {
+                    let s = &states[0];
+                    dinfo!(
+                        "ws login ok: power={} mode={} target={} current={} state={} remain={} fresh={} status={:?}",
+                        s.power, s.mode_code, s.target_temp, s.current_temp,
+                        s.status.get(heater_core::protocol::reg::STATE).copied().unwrap_or(0),
+                        s.water_remain, s.freshness, s.status
+                    );
+                }
                 self.set_conn(Conn::Connected);
                 self.on_state(states[0].clone());
-            } else if op == Op::Login.as_u8() && v.get("Code").and_then(|c| c.as_i64()) != Some(0) {
-                // Login refused — the token is probably stale. Force a real login.
-                log::warn!("ws login refused: {text}");
+            } else if op == Op::Login.as_u8() {
+                // Login reply without our device: refused, or an empty list.
+                dlog!("ws login reply without our device: {}", diag::scrub(text));
                 self.shared.lock().unwrap().snap.state = None;
+            } else {
+                log::debug!("ws op {op}: no state for {}", device.id);
             }
         }
     }
@@ -711,14 +788,30 @@ fn connect_with_timeout(url: &str) -> Result<tungstenite::WebSocket<WsStream>, S
         .ok_or("dns: no address")?;
     let tcp = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))
         .map_err(|e| format!("tcp {host}:{port}: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+    // The TLS + HTTP-upgrade handshake reads the server's replies, so it
+    // needs a real timeout. (With the 100 ms poll timeout already set, the
+    // handshake's first read timed out and every connect failed with
+    // os error 10060 — that was the "已断开" bug.)
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("timeout: {e}"))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("timeout: {e}"))?;
     tcp.set_nodelay(true).ok();
-    let stream = tungstenite::client_tls(url, tcp)
-        .map(|(s, _)| s)
-        .map_err(|e| format!("tls/handshake: {e}"))?;
+    let (stream, _resp) =
+        tungstenite::client_tls(url, tcp).map_err(|e| format!("tls/handshake: {e}"))?;
+    // Handshake done: now switch to the short poll timeout the worker's
+    // loop relies on to wake up for UI messages.
+    let sock = match stream.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => Some(&s.sock),
+        tungstenite::stream::MaybeTlsStream::Plain(s) => Some(s),
+        _ => None,
+    };
+    if let Some(sock) = sock {
+        sock.set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|e| format!("timeout: {e}"))?;
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| format!("timeout: {e}"))?;
+    }
     Ok(stream)
 }
 

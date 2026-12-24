@@ -91,10 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app,
         shot: std::env::var("HEATER_SHOT")
             .ok()
+            // Live screenshot wants the real window; it is read in `redraw`.
+            .or_else(|| std::env::var("HEATER_LIVE_SHOT").ok())
             .map(std::path::PathBuf::from),
         shot_frames: 0,
         cursor: PhysicalPosition::new(0.0, 0.0),
         last_tick: std::time::Instant::now(),
+        started: std::time::Instant::now(),
     };
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.run_app(&mut handler)?;
@@ -110,6 +113,7 @@ struct Handler {
     shot_frames: u32,
     cursor: PhysicalPosition<f64>,
     last_tick: std::time::Instant,
+    started: std::time::Instant,
 }
 
 /// Let DWM round the window corners (Windows 11). No-op elsewhere.
@@ -189,11 +193,21 @@ impl Handler {
         }
         self.app.animating = animating;
 
-        if let Some(_path) = &self.shot {
+        // Live screenshot: `HEATER_LIVE_SHOT=<png>` + `HEATER_SHOT_AFTER=<s>`
+        // runs the real window (real connection) for that long, then saves
+        // the frame and exits. Needs --features screenshot.
+        if let Some(path) = &self.shot {
             self.shot_frames += 1;
-            if self.shot_frames >= 150 || (self.shot_frames > 30 && !self.app.animating) {
+            let after = std::env::var("HEATER_SHOT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let due = if after > 0 {
+                self.started.elapsed().as_secs() >= after
+            } else {
+                self.shot_frames >= 150 || (self.shot_frames > 30 && !self.app.animating)
+            };
+            if due {
                 #[cfg(feature = "screenshot")]
-                canvas::save_png(&px, w, h, _path);
+                canvas::save_png(&px, w, h, path);
+                log::warn!("live shot saved to {} (window {w}x{h} px, scale {scale})", path.display());
                 let _ = window.set_visible(false);
                 el.exit();
             }
@@ -228,6 +242,14 @@ impl ApplicationHandler for Handler {
         window.set_visible(true);
         window.request_redraw();
         self.window = Some(window);
+        // A pending live screenshot must wake the loop at its deadline even
+        // with no input and no redraw requests (Wait would sleep forever).
+        let after = std::env::var("HEATER_SHOT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if after > 0 && self.shot.is_some() {
+            el.set_control_flow(ControlFlow::WaitUntil(
+                self.started + std::time::Duration::from_secs(after),
+            ));
+        }
     }
 
     fn window_event(
@@ -300,6 +322,16 @@ impl ApplicationHandler for Handler {
         if self.app.needs_redraw() {
             if let Some(w) = &self.window {
                 w.request_redraw();
+            }
+        }
+        // A pending live screenshot needs a frame at the deadline even if
+        // the panel is idle (Wait mode would otherwise never redraw).
+        if self.shot.is_some() {
+            let after = std::env::var("HEATER_SHOT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if after > 0 && self.started.elapsed().as_secs() >= after {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
         }
     }
