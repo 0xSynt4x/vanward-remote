@@ -85,13 +85,19 @@ pub struct Line {
     pub advance: f32,
 }
 
+type LineCache =
+    std::cell::RefCell<std::collections::HashMap<(String, u32, Family), std::rc::Rc<Line>>>;
+type GlyphCache = std::cell::RefCell<
+    std::collections::HashMap<(Family, u16, u32, i32, i32), std::rc::Rc<GlyphBitmap>>,
+>;
+
 thread_local! {
     /// Shaped lines by (text, size, family): the panel redraws the same
     /// labels every animation frame, and shaping walks outline bounds.
-    static LINE_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, Family), std::rc::Rc<Line>>> =
+    static LINE_CACHE: LineCache =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Rasterised glyph coverage by (family, glyph, scale, sub-pixel offset).
-    static GLYPH_CACHE: std::cell::RefCell<std::collections::HashMap<(Family, u16, u32, i32, i32), std::rc::Rc<GlyphBitmap>>> =
+    static GLYPH_CACHE: GlyphCache =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 

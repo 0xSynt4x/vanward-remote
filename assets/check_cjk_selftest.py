@@ -3,9 +3,10 @@ subset list at a chosen spot, expects pass/fail, and always restores."""
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-root = Path(sys.argv[1]).resolve()
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 checker = root / "assets" / "check_cjk.py"
 py = sys.executable
 env = dict(os.environ, PYTHONUTF8="1")
@@ -64,7 +65,7 @@ core = root / "src" / "core" / "protocol.rs"
 ok &= with_patched(core, lambda t: t + f'\n#[allow(dead_code)]\nconst _PLANT: &str = "{PLANT}";\n', "unlisted char in core/ (not UI)", 0)
 
 # The "scans nothing" guard: point the checker at an empty tree.
-empty = Path(os.environ["TEMP"]) / "check_cjk_empty_repo"
+empty = Path(tempfile.gettempdir()) / "check_cjk_empty_repo"
 (empty / "assets").mkdir(parents=True, exist_ok=True)
 (empty / "assets" / "subset.py").write_text('CJK_TEXT = """\u666e"""\n', encoding="utf-8")
 (empty / "assets" / "check_cjk.py").write_bytes(checker.read_bytes())

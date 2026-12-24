@@ -157,8 +157,11 @@ struct Cursor {
     sy: f32,
 }
 
+type FlatCache =
+    std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<Vec<(f32, f32)>>>>>;
+
 thread_local! {
-    static FLAT_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<Vec<(f32, f32)>>>>> =
+    static FLAT_CACHE: FlatCache =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -183,7 +186,7 @@ fn flatten_uncached(d: &str) -> Vec<Vec<(f32, f32)>> {
     fn skip_ws(it: &mut std::iter::Peekable<std::str::Chars>) {
         while it
             .peek()
-            .map_or(false, |ch| ch.is_whitespace() || *ch == ',')
+            .is_some_and(|ch| ch.is_whitespace() || *ch == ',')
         {
             it.next();
         }
@@ -195,10 +198,11 @@ fn flatten_uncached(d: &str) -> Vec<Vec<(f32, f32)>> {
             s.push(it.next().unwrap());
         }
         while let Some(&ch) = it.peek() {
-            if ch.is_ascii_digit() || ch == '.' || ((ch == 'e' || ch == 'E') && !s.is_empty()) {
-                s.push(ch);
-                it.next();
-            } else if ch == '-' && s.ends_with(['e', 'E']) {
+            if ch.is_ascii_digit()
+                || ch == '.'
+                || ((ch == 'e' || ch == 'E') && !s.is_empty())
+                || (ch == '-' && s.ends_with(['e', 'E']))
+            {
                 s.push(ch);
                 it.next();
             } else {
@@ -211,7 +215,7 @@ fn flatten_uncached(d: &str) -> Vec<Vec<(f32, f32)>> {
     let push = |cur: &mut Vec<(f32, f32)>, p: (f32, f32)| {
         if cur
             .last()
-            .map_or(true, |l| (l.0 - p.0).hypot(l.1 - p.1) > 1e-4)
+            .is_none_or(|l| (l.0 - p.0).hypot(l.1 - p.1) > 1e-4)
         {
             cur.push(p);
         }
@@ -444,12 +448,16 @@ fn stroke_px(px: &mut Pixmap, path: &tiny_skia::Path, color: Color, width: f32) 
     );
 }
 
+type IconMaskCache = std::cell::RefCell<
+    std::collections::HashMap<(usize, u32, u32, u32), std::rc::Rc<crate::draw::Mask>>,
+>;
+
 thread_local! {
     /// Icon coverage masks by (icon identity, size, stroke width, ppp):
     /// stroking paths with tiny-skia every frame is slow; tinting a cached
     /// mask is not. Colour is applied at composite time, so animation
     /// colour changes stay free.
-    static ICON_MASKS: std::cell::RefCell<std::collections::HashMap<(usize, u32, u32, u32), std::rc::Rc<crate::draw::Mask>>> =
+    static ICON_MASKS: IconMaskCache =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -473,7 +481,7 @@ fn icon_mask(icon: Icon, rect: Rect, width: f32, ppp: f32) -> std::rc::Rc<crate:
             width,
             ppp,
         );
-        for (i, px4) in tmp.data().chunks_exact(4).enumerate() {
+        for (i, px4) in tmp.data().as_chunks::<4>().0.iter().enumerate() {
             cov[i] = px4[3];
         }
     }

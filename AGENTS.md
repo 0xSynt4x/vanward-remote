@@ -26,14 +26,15 @@
 │  ├─ app.rs       状态、动画缓动、交互逻辑
 │  ├─ draw/        各部件绘制（bg 圆环 · cards · modes · power · sheets 弹窗/登录 · topbar）
 │  └─ …            hit 命中区 · text 字体排版 · icons SVG 描边 · theme 令牌 · persist 预约槽本机存储
-├─ assets/         内嵌字体子集（Noto Sans SC 500 + Inter，OFL）+ subset.py + check_cjk.py
+├─ assets/         内嵌字体子集（Noto Sans SC 500 + Inter，OFL）+ subset.py + check_cjk.py（+自测）
+├─ .github/workflows/ci.yml  CI：漏字检查 + 零警告 check/clippy + 测试；打 tag 发 Release 附 exe
 ├─ design/         可交互设计稿 + 设计说明 + 图标集
 ├─ docs/           protocol.md 逆向文档、screenshots/ 成品截图
 └─ reference/      官方 app JS / H5 控制页（版权代码，不入库，.gitignore 排除；照 docs/protocol.md 自取）
 ```
 
 - 🔴 **引用规则**：`src/lib.rs`、`src/core/`、`src/runtime/` 内部互相用 `crate::core::…`；`main.rs` 及其模块（app/draw/hit/…）、`bin/probe.rs` 用 `heater_remote::core::…` / `heater_remote::runtime::…`。
-- **构建/测试** `cargo test --release`；正式运行 `cargo run --release`。
+- **构建/测试** `cargo test --release`；正式运行 `cargo run --release`。提交前过三关（CI 同款）：`python assets/check_cjk.py`、`cargo check --all-targets --features screenshot` 零警告、`cargo clippy --all-targets --features screenshot -- -D warnings`。改了 check_cjk.py 再跑 `python assets/check_cjk_selftest.py` 六项全 OK。
 - **调试日志** `%APPDATA%\heater-remote\log.txt`（凭据已抹除）。
 - **调试别和桌面 app 同时登一个号**——万和单账号单会话，会互相顶掉。用家庭成员小号调试。
 - session 存 Windows 凭据管理器（`keyring` 3 必须开 `windows-native` feature，否则静默走内存 mock）。

@@ -98,7 +98,7 @@ impl HeaterState {
     pub fn from_status(status: &[u32]) -> Self {
         let mut padded = status.to_vec();
         padded.resize(STATUS_LEN, 0);
-        let get = |i: usize| padded[i] as u32;
+        let get = |i: usize| padded[i];
         Self {
             power: get(reg::POWER) == 1,
             mode_code: get(reg::MODE),
@@ -371,6 +371,49 @@ impl Cloud {
     }
 }
 
+/// Parse one device record. The server returns PascalCase keys
+/// (`DeviceId`, `Product`); accept either spelling so a server-side change
+/// in casing does not silently empty the list.
+fn device_from_json(d: &Value) -> Option<Device> {
+    let s = |obj: &Value, k: &str| -> String {
+        get(obj, k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let product = get(d, "product");
+    let ps = |k: &str| product.map(|p| s(p, k)).unwrap_or_default();
+    // `online` arrives as a bool or as a number; either way "truthy".
+    let online = get(d, "online")
+        .map(|x| x.as_bool().unwrap_or_else(|| x.as_i64().unwrap_or(0) != 0))
+        .unwrap_or(false);
+    // Prefer a user-set alias; fall back to the product model.
+    let alias = s(d, "alias");
+    let model = ps("model");
+    let id = s(d, "deviceId");
+    if id.is_empty() {
+        return None;
+    }
+    Some(Device {
+        id,
+        name: if alias.is_empty() { model.clone() } else { alias },
+        model,
+        series: ps("series"),
+        online,
+    })
+}
+
+/// `"deviceId"` → `"DeviceId"`.
+fn cap(k: &str) -> String {
+    let mut c = k.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Look a key up preferring the capitalised spelling.
+fn get<'a>(obj: &'a Value, k: &str) -> Option<&'a Value> {
+    obj.get(cap(k)).or_else(|| obj.get(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,47 +498,4 @@ mod tests {
         assert_eq!(dev.name, "浴室");
         assert!(!dev.online);
     }
-}
-
-/// Parse one device record. The server returns PascalCase keys
-/// (`DeviceId`, `Product`); accept either spelling so a server-side change
-/// in casing does not silently empty the list.
-fn device_from_json(d: &Value) -> Option<Device> {
-    let s = |obj: &Value, k: &str| -> String {
-        get(obj, k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-    };
-    let product = get(d, "product");
-    let ps = |k: &str| product.map(|p| s(p, k)).unwrap_or_default();
-    // `online` arrives as a bool or as a number; either way "truthy".
-    let online = get(d, "online")
-        .map(|x| x.as_bool().unwrap_or_else(|| x.as_i64().unwrap_or(0) != 0))
-        .unwrap_or(false);
-    // Prefer a user-set alias; fall back to the product model.
-    let alias = s(d, "alias");
-    let model = ps("model");
-    let id = s(d, "deviceId");
-    if id.is_empty() {
-        return None;
-    }
-    Some(Device {
-        id,
-        name: if alias.is_empty() { model.clone() } else { alias },
-        model,
-        series: ps("series"),
-        online,
-    })
-}
-
-/// `"deviceId"` → `"DeviceId"`.
-fn cap(k: &str) -> String {
-    let mut c = k.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
-}
-
-/// Look a key up preferring the capitalised spelling.
-fn get<'a>(obj: &'a Value, k: &str) -> Option<&'a Value> {
-    obj.get(cap(k)).or_else(|| obj.get(k))
 }

@@ -33,7 +33,7 @@ where
                 return Err(Error::new(ErrorKind::ConnectionAborted, "closed by server"));
             }
             Err(tungstenite::Error::Io(e)) if would_block(&e) => return Ok(None),
-            Err(e) => return Err(Error::new(ErrorKind::Other, e.to_string())),
+            Err(e) => return Err(Error::other(e.to_string())),
         }
     }
 }
@@ -52,7 +52,7 @@ where
 {
     sock.write(msg)
         .and_then(|_| sock.flush())
-        .map_err(|e| Error::new(ErrorKind::Other, e.to_string()))
+        .map_err(|e| Error::other(e.to_string()))
 }
 
 /// `[op][len:u32 BE][json]` → `(op, json)`. Short or malformed → `None`.

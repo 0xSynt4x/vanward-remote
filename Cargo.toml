@@ -2,8 +2,10 @@
 name = "heater-remote"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Minimal remote for the Vanward E60-A7Pro-33 water heater — pure Rust, CPU-rendered"
 license = "MIT"
+default-run = "heater-desktop"
 
 [[bin]]
 name = "heater-desktop"

@@ -208,7 +208,7 @@ impl Handler {
                 #[cfg(feature = "screenshot")]
                 canvas::save_png(&px, w, h, path);
                 log::warn!("live shot saved to {} (window {w}x{h} px, scale {scale})", path.display());
-                let _ = window.set_visible(false);
+                window.set_visible(false);
                 el.exit();
             }
         }

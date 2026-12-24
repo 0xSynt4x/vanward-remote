@@ -825,7 +825,7 @@ impl App {
         if let Some(Sheet::Reserve) = self.sheet {
             if self
                 .cursor
-                .map_or(false, |p| hit::test(self, p) == Some(Hit::ReserveTempSlider))
+                .is_some_and(|p| hit::test(self, p) == Some(Hit::ReserveTempSlider))
             {
                 if let Some(d) = self.draft.as_mut() {
                     let step = if dy > 0.0 { -1i32 } else { 1 };
@@ -838,7 +838,7 @@ impl App {
         }
         if let Some(Sheet::Time { .. }) = self.sheet {
             if let Some(p) = self.cursor {
-                if hit::test(self, p).map_or(false, |h| matches!(h, Hit::WheelHour | Hit::WheelMin))
+                if hit::test(self, p).is_some_and(|h| matches!(h, Hit::WheelHour | Hit::WheelMin))
                 {
                     let is_hour = hit::test(self, p) == Some(Hit::WheelHour);
                     let rows = dy / 38.0;
@@ -855,7 +855,7 @@ impl App {
         }
         if self
             .cursor
-            .map_or(false, |p| hit::test(self, p) == Some(Hit::Ring))
+            .is_some_and(|p| hit::test(self, p) == Some(Hit::Ring))
             && self.adjustable()
         {
             let step = if dy > 0.0 { -1i32 } else { 1 };
@@ -1022,7 +1022,7 @@ impl App {
             }
         }
         if let Some(p) = self.mode_preview {
-            let agreed = self.state().map_or(false, |s| match p.mode {
+            let agreed = self.state().is_some_and(|s| match p.mode {
                 ModeId::Reserve => {
                     s.appointment_active && s.book_mask == p.mask && s.target_temp == p.temp
                 }
@@ -1036,7 +1036,7 @@ impl App {
         if self.view == View::Login
             && self.conn() != Conn::Disconnected
             && self.state().is_some()
-            && self.logging_in == false
+            && !self.logging_in
             && self.phone.is_empty()
         {
             self.view = View::Main;
@@ -1162,9 +1162,9 @@ impl App {
             Some(Hit::Mode(i)) if self.sheet.is_none() && self.view == View::Main => Some(i),
             _ => None,
         };
-        for i in 0..7 {
+        for (i, a) in self.a_mode_hover.iter_mut().enumerate() {
             busy |= ease(
-                &mut self.a_mode_hover[i],
+                a,
                 if hover_mode == Some(i) { 1.0 } else { 0.0 },
                 dt * 3.0,
             );

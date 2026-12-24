@@ -42,7 +42,7 @@ pub fn overlay(px: &mut Pixmap, app: &App, ppp: f32) {
     let a = (0.55 * app.a_dim.clamp(0.0, 1.0) * 255.0) as u32;
     if a > 0 {
         let inv = 255 - a;
-        for px4 in px.data_mut().chunks_exact_mut(4) {
+        for px4 in px.data_mut().as_chunks_mut::<4>().0 {
             px4[0] = ((6 * a + px4[0] as u32 * inv) / 255) as u8;
             px4[1] = ((10 * a + px4[1] as u32 * inv) / 255) as u8;
             px4[2] = ((15 * a + px4[2] as u32 * inv) / 255) as u8;
@@ -545,6 +545,8 @@ pub fn login(px: &mut Pixmap, app: &App, ppp: f32) {
     );
 }
 
+// Drawing primitive: bundling these into a struct would obscure call sites.
+#[allow(clippy::too_many_arguments)]
 fn field(
     px: &mut Pixmap,
     app: &App,

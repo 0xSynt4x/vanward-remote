@@ -8,6 +8,11 @@ A missing glyph renders as tofu (this bit us once with the two chars for
 Only the UI layer is scanned (main.rs and its modules). The protocol and
 connection layers never draw text, and `#[cfg(test)]` blocks are skipped
 because test fixtures ("浴室", "普通日志") are not UI strings.
+
+When fontTools is available (CI installs it), the embedded font itself is
+also checked: every char in CJK_TEXT must exist in assets/cjk.ttf, so
+editing the list without re-running subset.py fails here instead of
+shipping tofu.
 """
 import re
 import sys
@@ -72,6 +77,28 @@ def main() -> int:
         print(f"no UI source found under {SRC} — refusing to pass")
         return 1
     print(f"CJK subset list covers all UI strings ({files} files, {scanned} lines scanned).")
+
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        print("fontTools not installed — skipping embedded-font glyph check.")
+        return 0
+    font_path = ROOT / "assets" / "cjk.ttf"
+    if not font_path.is_file():
+        print(f"embedded font not found: {font_path}")
+        return 1
+    cmap = TTFont(font_path).getBestCmap()
+    no_glyph = sorted(
+        {ch for ch in have if "\u4e00" <= ch <= "\u9fff" and ord(ch) not in cmap}
+    )
+    if no_glyph:
+        print(
+            "chars in CJK_TEXT but missing from assets/cjk.ttf: "
+            + "".join(no_glyph)
+        )
+        print("Re-run assets/subset.py to regenerate the font.")
+        return 1
+    print("Embedded font contains every char in CJK_TEXT.")
     return 0
 
 

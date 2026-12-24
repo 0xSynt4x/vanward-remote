@@ -32,7 +32,7 @@ pub fn render(app: &mut App, w: u32, h: u32, ppp: f32, dt: f32) -> (Vec<u32>, bo
         let mut slot = cell.borrow_mut();
         let stale = slot
             .as_ref()
-            .map_or(true, |p| p.width() != w || p.height() != h);
+            .is_none_or(|p| p.width() != w || p.height() != h);
         if stale {
             *slot = Pixmap::new(w, h);
         }
@@ -53,7 +53,7 @@ pub fn render(app: &mut App, w: u32, h: u32, ppp: f32, dt: f32) -> (Vec<u32>, bo
 fn pack(px: &Pixmap) -> Vec<u32> {
     let src = px.data();
     let mut out = Vec::with_capacity(src.len() / 4);
-    for p in src.chunks_exact(4) {
+    for p in src.as_chunks::<4>().0 {
         // The window is opaque, so alpha is always 255: no un-premultiply.
         out.push((p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32);
     }

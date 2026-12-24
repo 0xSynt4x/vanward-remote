@@ -131,7 +131,7 @@ fn stroke_inside(px: &mut Pixmap, r: Rect, radius: f32, stroke_c: Option<(Color,
                     Transform::identity(),
                     None,
                 );
-                for (i, px4) in tmp.data().chunks_exact(4).enumerate() {
+                for (i, px4) in tmp.data().as_chunks::<4>().0.iter().enumerate() {
                     cov[i] = px4[3];
                 }
             }
@@ -162,8 +162,10 @@ pub struct Mask {
     pub cov: Vec<u8>,
 }
 
+type MaskCache<K> = std::cell::RefCell<std::collections::HashMap<K, std::rc::Rc<Mask>>>;
+
 thread_local! {
-    static MASKS: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32, u32), std::rc::Rc<Mask>>> =
+    static MASKS: MaskCache<(u32, u32, u32, u32)> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -191,7 +193,7 @@ pub fn round_mask(r: Rect, radius: f32, ppp: f32) -> std::rc::Rc<Mask> {
                 Transform::identity(),
                 None,
             );
-            for (i, px4) in tmp.data().chunks_exact(4).enumerate() {
+            for (i, px4) in tmp.data().as_chunks::<4>().0.iter().enumerate() {
                 cov[i] = px4[3];
             }
         }
@@ -374,9 +376,9 @@ pub fn blend_mask_vgrad(
 }
 
 thread_local! {
-    static CIRCLE_MASKS: std::cell::RefCell<std::collections::HashMap<(u32, u32), std::rc::Rc<Mask>>> =
+    static CIRCLE_MASKS: MaskCache<(u32, u32)> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    static BORDER_MASKS: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32, u32, u32), std::rc::Rc<Mask>>> =
+    static BORDER_MASKS: MaskCache<(u32, u32, u32, u32, u32)> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -400,7 +402,7 @@ pub fn fill_circle(px: &mut Pixmap, c: Pos, r: f32, color: Color, ppp: f32) {
                 Transform::identity(),
                 None,
             );
-            for (i, px4) in tmp.data().chunks_exact(4).enumerate() {
+            for (i, px4) in tmp.data().as_chunks::<4>().0.iter().enumerate() {
                 cov[i] = px4[3];
             }
         }
@@ -421,8 +423,10 @@ pub fn fill_circle(px: &mut Pixmap, c: Pos, r: f32, color: Color, ppp: f32) {
 
 /// Linear-gradient paint between two points (panel points).
 pub fn grad_paint(from: Pos, to: Pos, stops: &[(f32, Color)], ppp: f32) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.anti_alias = true;
+    let mut p = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
     let stops: Vec<GradientStop> = stops
         .iter()
         .map(|(o, c)| GradientStop::new(*o, *c))
@@ -467,6 +471,8 @@ pub fn round_rect_hgrad(
 }
 
 /// Shape + draw one line of text, ink-anchored at `pos`.
+// Drawing primitive: bundling these into a struct would obscure call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn text_at(
     px: &mut Pixmap,
     s: &str,

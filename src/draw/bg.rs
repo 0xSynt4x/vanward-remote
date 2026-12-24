@@ -126,7 +126,7 @@ pub fn background(px: &mut Pixmap, app: &App, ppp: f32) {
     let (w, h) = (px.width(), px.height());
     TABLES.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let stale = slot.as_ref().map_or(true, |t| {
+        let stale = slot.as_ref().is_none_or(|t| {
             t.w != w || t.h != h || t.ppp_bits != ppp.to_bits()
         });
         if stale {
@@ -166,8 +166,8 @@ pub fn background(px: &mut Pixmap, app: &App, ppp: f32) {
                 0
             };
             if da > 0 {
-                for k in 0..3 {
-                    c[k] = (c[k] * (255 - da) + 255 * da) / 255;
+                for ch in c.iter_mut() {
+                    *ch = (*ch * (255 - da) + 255 * da) / 255;
                 }
             }
             let o = i * 4;
